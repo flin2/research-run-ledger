@@ -23,6 +23,8 @@ import time
 
 import pytest
 
+from rrun.model.ids import suggest_project_key
+
 
 # Let the CLI deadline govern the real trial even when the suite uses a shorter pytest timeout.
 pytestmark = [pytest.mark.site, pytest.mark.timeout(0)]
@@ -106,7 +108,7 @@ def test_site_run(key):
     assert scheduler_version and python_version, checks
 
     subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
-    call("project_init", "project", "init", "--key", work.name.replace("_", "-"), "--site", key)
+    call("project_init", "project", "init", "--key", suggest_project_key(work.name), "--site", key)
     settings = _settings(repo, env, key)
     script = repo / "run.sh"
     script.write_text(

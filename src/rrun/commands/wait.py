@@ -87,11 +87,20 @@ def _proc_token(pid):
             return None
 
 
+# A live waiter whose heartbeat is older than this many seconds, or three polls if longer, is treated as hung. The floor
+# keeps a short --poll from declaring a waiter that is still starting, or briefly starved, stale and killing it.
+_STALE_FLOOR_SECONDS = 30.0
+
+
 def _alive(record):
     if record.get("verdict") is not None:
         return False
     pid = record.get("pid")
-    if not isinstance(pid, int) or pid <= 0 or _now() - record["heartbeat_time"] > 3 * record["poll"]:
+    if (
+        not isinstance(pid, int)
+        or pid <= 0
+        or _now() - record["heartbeat_time"] > max(3 * record["poll"], _STALE_FLOOR_SECONDS)
+    ):
         return False
     try:
         os.kill(pid, 0)

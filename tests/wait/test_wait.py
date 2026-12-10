@@ -182,6 +182,18 @@ def test_detach_to_verdict(tmp_path, scheduler, local_site):
         call("watch", "stop", watch_id)
 
 
+def test_starting_waiter_with_short_poll_is_not_stale(monkeypatch):
+    # A detached waiter that needs longer than three short polls to start must not be judged stale and killed.
+    record = {"verdict": None, "pid": os.getpid(), "process_token": wait._proc_token(os.getpid()), "poll": 0.1}
+    monkeypatch.setattr(wait, "_now", lambda: 1000.0)
+    record["heartbeat_time"] = 1000.0 - 5
+    assert wait._alive(record)
+    record["heartbeat_time"] = 1000.0 - wait._STALE_FLOOR_SECONDS - 1
+    assert not wait._alive(record)
+    record.update(poll=60.0, heartbeat_time=1000.0 - 170)
+    assert wait._alive(record)
+
+
 def test_precedence_and_wait_facts():
     assert wait.most_urgent(["failed", "unknown", "deadline"]) == "unknown"
     assert (
@@ -242,20 +254,25 @@ def test_follower_keeps_own_deadline(tmp_path, scheduler, local_site, leader_end
     ).stdout.strip()
     leader = call("wait", "cluster1:" + job, "--poll", "0.1", "--deadline", "3s", "--detach")[1]["result"]["watch_id"]
     follower = subprocess.Popen(
-        [sys.executable, "-m", "rrun", "--json", "wait", "cluster1:" + job, "--poll", "0.1", "--deadline", "20s"],
+        [sys.executable, "-m", "rrun", "--json", "wait", "cluster1:" + job, "--poll", "0.1", "--deadline", "90s"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
     try:
-        until(lambda: v if (v := call("watch", "show", leader)[1]["result"])["last_observation"] else None)
+        until(lambda: v if (v := call("watch", "show", leader)[1]["result"])["last_observation"] else None, timeout=30)
         if leader_end == "stopped":
             call("watch", "stop", leader)
         else:
-            # A slow first session can end the leader as unreachable; the follower takes over from either.
-            until(lambda: call("watch", "show", leader)[1]["result"]["verdict"] in {"deadline", "unreachable"})
+            # A slow first session can end the leader as unreachable; the follower takes over from either. Under a
+            # loaded full suite the detached leader can take well past its 3-second deadline to observe and to record
+            # a verdict; the waits stay within the suite's 120-second limit per test, and the follower's deadline
+            # outlasts them.
+            until(
+                lambda: call("watch", "show", leader)[1]["result"]["verdict"] in {"deadline", "unreachable"}, timeout=30
+            )
         release.touch()
-        out, err = follower.communicate(timeout=25)
+        out, err = follower.communicate(timeout=30)
         assert follower.returncode == 0, (out, err)
         assert json.loads(out)["result"]["verdict"] == "done"
     finally:

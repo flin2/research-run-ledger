@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 — 2026-12-10
+
+- Waiting: a detached `wait` with a short `--poll` is no longer judged stale and killed by an identical `wait` while it is still starting; a live waiter now counts as hung only after three polls or 30 seconds, whichever is longer.
+- Install: the README installs a GitHub tag directly with pip; uv cannot fetch from the repository's SHA-256 objects.
+- Tests: the SSH loop test no longer requires `TMPDIR` to be set, which GitHub's hosted Linux runner leaves unset, the follower deadline test allows for a slow leader under load, and the site-run harness derives a valid project key from any temporary directory name.
+
 ## 0.1.0 — 2026-12-10
 
 - Recording and submitting: register projects and runs, snapshot committed code, and submit jobs, arrays, and dependencies to Slurm, Torque, or a direct runner. Resume interrupted submissions without submitting a second job.

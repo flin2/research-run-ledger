@@ -18,7 +18,7 @@ Or with pip:
 python -m pip install research-run-ledger
 ```
 
-Each [release](https://github.com/flin2/research-run-ledger/releases) is also tagged on GitHub and carries the wheel and source distribution; `uv tool install "git+https://github.com/flin2/research-run-ledger@v0.1.0"` installs a tag directly.
+Each [release](https://github.com/flin2/research-run-ledger/releases) is also tagged on GitHub and carries the wheel and source distribution. The repository uses SHA-256 object IDs, so installing a tag directly needs pip and Git 2.41 or newer, `python -m pip install "git+https://github.com/flin2/research-run-ledger@v0.1.0"`; uv cannot fetch from SHA-256 repositories.
 
 ## A run in five commands
 

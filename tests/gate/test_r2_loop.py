@@ -150,6 +150,8 @@ def test_ssh_loop(prepared, capsys, monkeypatch, tool_env, driver):  # noqa: F81
             + "".join(
                 f"export {key}={shlex.quote(scheduler.env[key])}\n"
                 for key in ("PATH", "RRUN_STANDIN_STATE", "RRUN_STANDIN_USER", "RRUN_STANDIN_NODE", "TMPDIR")
+                # GitHub's hosted Linux runner leaves TMPDIR unset.
+                if key in scheduler.env
             )
             + f'exec {shlex.quote(sys.executable)} "$@"\n'
         )

@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "copy",
+    "{src_unreachable}",
+    "{dst}",
+    "--run",
+    "{run}",
+    "--project",
+    "{project}",
+    "--request-id",
+    "{request}",
+    "--json"
+  ],
+  "stdout_lines": [
+    "{\"schema\":1,\"ok\":false,\"result\":null,\"error\":{\"code\":\"unreachable\",\"message\":\"could not start a session with alias 'local': [Errno 32] Broken pipe\",\"retry\":true,\"fix\":\"ssh local true\"}}"
+  ],
+  "exit": 4
+}

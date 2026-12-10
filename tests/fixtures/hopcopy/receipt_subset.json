@@ -1,0 +1,12 @@
+{
+  "argv": [
+    "receipt",
+    "{subset_attempt}",
+    "--files",
+    "--json"
+  ],
+  "stdout_lines": [
+    "{\"schema\":1,\"ok\":true,\"result\":{\"receipt\":{\"attempt\":\"20261207T104301Z-df1ed3a1\",\"byte_count\":3,\"destination\":{\"account\":\"example\",\"host\":\"localhost\",\"path\":\"{dst}\",\"site\":\"workstation\"},\"file_count\":1,\"manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"origin\":{\"actor\":{\"host\":\"localhost\",\"kind\":\"script\",\"login\":\"example\",\"model\":null,\"session\":null,\"tool\":null},\"workstation\":\"localhost\"},\"read_only\":false,\"schema\":1,\"source\":{\"account\":\"example\",\"host\":\"localhost\",\"path\":\"{src}\",\"site\":\"compute\"},\"verified_at\":\"2026-01-01T00:00:00Z\"},\"files\":[{\"path\":\".\",\"type\":\"directory\",\"mode\":493},{\"path\":\"bin\",\"type\":\"directory\",\"mode\":493},{\"path\":\"bin/run\",\"type\":\"file\",\"mode\":493,\"size\":3,\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}]},\"error\":null}"
+  ],
+  "exit": 0
+}

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+schema = 1
+
+[site]
+key = "example-cluster"
+user = "alice"
+hostnames = ["login.example.org"]
+
+[ssh]
+alias = "example-cluster"
+python = "/usr/bin/python3"
+
+[scheduler]
+driver = "slurm"
+
+[storage]
+root = "/scratch/$USER/rrun"
+scratch = { default = "/scratch/$USER/rrun-scratch" }
+
+[submit.defaults]
+partition = "general"
+
+[capabilities]
+process_tracking = "cgroup"
+
+# Enable this table with config-transfer.toml to route larger payloads through HopCopy.
+# [transfer]
+# direct_max_bytes = 1048576

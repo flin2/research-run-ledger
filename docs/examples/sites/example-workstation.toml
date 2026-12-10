@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+schema = 1
+
+[site]
+key = "example-workstation"
+user = "alice"
+hostnames = ["workstation.example.org"]
+
+[ssh]
+alias = "example-workstation"
+python = "/usr/bin/python3"
+
+# Direct jobs run in systemd user units on Linux.
+[scheduler]
+driver = "direct"
+
+[storage]
+root = "/home/alice/rrun-jobs"
+scratch = { default = "/home/alice/rrun-scratch" }

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[store]
+home = "local"
+path = "$HOME/.local/share/rrun"
+
+[backup]
+# Set both entries to the same directory on a mounted filesystem separate from the store.
+# Omit this table if you do not use directory backups.
+targets = ["dir:/mnt/backup-disk/rrun"]
+off_disk = ["dir:/mnt/backup-disk/rrun"]

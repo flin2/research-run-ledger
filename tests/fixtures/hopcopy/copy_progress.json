@@ -1,0 +1,25 @@
+{
+  "argv": [
+    "copy",
+    "{src_progress}",
+    "{dst}",
+    "--run",
+    "{run}",
+    "--project",
+    "{project}",
+    "--request-id",
+    "{request}",
+    "--json"
+  ],
+  "stdout_lines": [
+    "{\"schema\":1,\"event\":\"phase\",\"attempt\":\"attempt-1\",\"phase\":\"created\",\"bytes_done\":null,\"bytes_total\":null,\"time\":\"2026-01-01T00:00:00Z\"}",
+    "{\"schema\":1,\"event\":\"transfer\",\"attempt\":\"attempt-1\",\"phase\":\"created\",\"bytes_done\":0,\"bytes_total\":3,\"time\":\"2026-01-01T00:00:00Z\"}",
+    "{\"schema\":1,\"event\":\"transfer\",\"attempt\":\"attempt-1\",\"phase\":\"created\",\"bytes_done\":3,\"bytes_total\":3,\"time\":\"2026-01-01T00:00:00Z\"}",
+    "{\"schema\":1,\"event\":\"phase\",\"attempt\":\"attempt-1\",\"phase\":\"transferred\",\"bytes_done\":null,\"bytes_total\":null,\"time\":\"2026-01-01T00:00:00Z\"}",
+    "{\"schema\":1,\"event\":\"phase\",\"attempt\":\"attempt-1\",\"phase\":\"verified\",\"bytes_done\":null,\"bytes_total\":null,\"time\":\"2026-01-01T00:00:00Z\"}",
+    "{\"schema\":1,\"event\":\"phase\",\"attempt\":\"attempt-1\",\"phase\":\"published\",\"bytes_done\":null,\"bytes_total\":null,\"time\":\"2026-01-01T00:00:00Z\"}",
+    "{\"schema\":1,\"event\":\"phase\",\"attempt\":\"attempt-1\",\"phase\":\"cleaned\",\"bytes_done\":null,\"bytes_total\":null,\"time\":\"2026-01-01T00:00:00Z\"}",
+    "{\"schema\":1,\"ok\":true,\"result\":{\"outcome\":\"published\",\"attempt\":\"attempt-1\",\"request_id\":\"{request-id}\",\"route\":\"direct\",\"route_reason\":\"small_payload\",\"source\":{\"site\":\"compute\",\"path\":\"{src}\"},\"destination\":{\"site\":\"workstation\",\"path\":\"{dst}\"},\"phase\":\"cleaned\",\"cleanup\":\"done\",\"receipt\":{\"schema\":1,\"attempt\":\"attempt-1\",\"origin\":{\"workstation\":\"localhost\",\"actor\":{\"kind\":\"script\",\"login\":\"example\",\"host\":\"localhost\",\"tool\":null,\"session\":null,\"model\":null}},\"source\":{\"site\":\"compute\",\"path\":\"{src}\",\"account\":\"example\",\"host\":\"localhost\"},\"destination\":{\"site\":\"workstation\",\"path\":\"{dst}\",\"account\":\"example\",\"host\":\"localhost\"},\"manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"file_count\":1,\"byte_count\":3,\"verified_at\":\"2026-01-01T00:00:00Z\",\"read_only\":false},\"next\":null},\"error\":null}"
+  ],
+  "exit": 0
+}

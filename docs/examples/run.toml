@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+site = "example-cluster"
+kind = "production"
+label = "hello"
+entrypoint = "run.sh"
+expect = ["output/hello.txt"]
+
+[resources]
+cpus = 1
+memory = "1G"
+walltime = "00:05:00"

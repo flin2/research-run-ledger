@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "copy",
+    "{src_confirmation_needed}",
+    "{dst}",
+    "--run",
+    "{run}",
+    "--project",
+    "{project}",
+    "--request-id",
+    "{request}",
+    "--json"
+  ],
+  "stdout_lines": [
+    "{\"schema\":1,\"ok\":false,\"result\":null,\"error\":{\"code\":\"confirmation_needed\",\"message\":\"payload is 3 bytes, above confirm_above_bytes=1; source {src} to destination workstation:{dst}; planned route is direct (small_payload)\",\"retry\":false,\"fix\":\"hopcopy copy {src} {dst} --run {run} --project {project} --request-id {request-id} --json --yes-large\"}}"
+  ],
+  "exit": 3
+}

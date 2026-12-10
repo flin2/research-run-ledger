@@ -1,0 +1,1 @@
+<Data><Node><name>node001</name><state>free</state><np>16</np></Node><Node><name>node002</name><state>job-exclusive</state><np>16</np></Node></Data>

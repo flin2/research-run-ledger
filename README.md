@@ -1,0 +1,44 @@
+# ResearchRunLedger
+
+ResearchRunLedger (`rrun`) records what ran on a research computing site, where it ran, what evidence supports the outcome, and which outputs still need collecting. It stages verified Git snapshots, submits jobs, follows them to a verdict, retrieves sealed outputs and checks when site data can be removed. Slurm, Torque and direct jobs in Linux systemd user units are supported.
+
+One user can keep the SQLite ledger on their workstation or use one store from several workstations over SSH. Your project decides when to start downstream work and which results to accept. `rrun` sends its endpoint code over SSH when needed.
+
+## Install
+
+On Linux or macOS, use Python 3.11 or newer. Install from [PyPI](https://pypi.org/project/research-run-ledger/) with [uv](https://docs.astral.sh/uv/), which puts `rrun` on your `PATH` in its own environment:
+
+```bash
+uv tool install research-run-ledger
+```
+
+Or with pip:
+
+```bash
+python -m pip install research-run-ledger
+```
+
+Each [release](https://github.com/flin2/research-run-ledger/releases) is also tagged on GitHub and carries the wheel and source distribution; `uv tool install "git+https://github.com/flin2/research-run-ledger@v0.1.0"` installs a tag directly.
+
+## A run in five commands
+
+From the configured Git project in the [quick start](https://github.com/flin2/research-run-ledger/blob/main/docs/quickstart.md), submit a spec, wait for a verdict, fetch the outputs, inspect the record and see what cleanup requires.
+
+```bash
+rrun submit run.toml
+rrun wait ./hello
+rrun fetch ./hello
+rrun show ./hello
+rrun clean ./hello --plan
+```
+
+## File transfers
+
+`rrun` has a built-in verified copy for staging snapshots and fetching outputs. To use optional HopCopy for large payloads, set `[transfer] command = ["hopcopy"]` in the workstation configuration and `[transfer] direct_max_bytes` in the site file. Payloads above that limit go through HopCopy with its own configuration. The ledger checks HopCopy's receipt against its manifest before accepting the copy.
+
+## More documentation
+
+- [Configuration and spec examples](https://github.com/flin2/research-run-ledger/tree/main/docs/examples) for Slurm, Torque and direct jobs, plus workstation settings for a local or remote store, transfer commands and notification hooks.
+- [Guide for scripts and agents](https://github.com/flin2/research-run-ledger/blob/main/docs/agents.md) for choosing commands, following events and interpreting exit codes.
+- [Scheduler driver interface](https://github.com/flin2/research-run-ledger/blob/main/docs/drivers.md) for adding a driver.
+- [Shared conventions](https://github.com/flin2/research-run-ledger/blob/main/docs/conventions.md) for configuration, output and exit codes.

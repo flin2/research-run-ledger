@@ -1,0 +1,47 @@
+# Copyright (C) 2026 Feng Lin
+# SPDX-License-Identifier: GPL-3.0-or-later
+schema = 1
+
+[site]
+key = "cluster1"
+title = "Example University HPC"
+user = "alice"                        # expected account, asserted on every session
+hostnames = ["login*.cluster1.example.edu"]
+verified = "2026-12-01"
+
+[ssh]
+alias = "cluster1"                    # default; config.toml maps a workstation's own alias
+fresh_login = true                    # polls use a new login, never a shared connection
+login_shell = true                    # commands run under bash -l
+python = "/usr/bin/python3"           # 3.8 or newer; runs every shipped script
+
+[scheduler]
+driver = "slurm"                      # slurm | torque | direct, or an added driver
+poll_min_seconds = 60
+
+[storage]
+root = "/scratch/$USER/runs"
+scratch = { default = "/scratch/$USER/tmp", fast = "/fast/$USER/tmp" }
+# resolver = ["some-command", "--json"]   # optional: an external command prints this table
+
+[submit]
+defaults = { partition = "general", nodes = 1, tasks = 1 }   # also account and qos where the site uses them
+
+[capabilities]
+accounting = true                     # terminal records survive in the accounting database
+process_tracking = "cgroup"           # permits automatic scratch removal
+node_scratch = "/tmp/run-$USER"
+terminal_record_seconds = 0           # 0: records kept; else seconds before a finished job is purged
+quota_command = "quota -s"
+attest_writers_stopped = false        # true where the scheduler cannot prove it
+
+[seal]
+job = { cpus = 1, memory = "2G", walltime = "02:00:00" }
+inline_max_files = 2000
+
+[transfer]
+# direct_max_bytes = 1048576          # optional: larger payloads go through the transfer command; unset, everything goes over SSH
+# site = "cluster1"                   # this account's key in HopCopy, if it differs
+
+[notes]
+evidence = "srun needs a login shell (checked 2026-12-01)."

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[store]
+home = "local"
+
+# Hooks see only verdicts from the last seven days that are still the run's headline.
+# The hook receives the saved event as JSON on stdin. Use its event_id to deduplicate retries.
+[notify.run]
+finished = ["/home/alice/bin/notify-run"]

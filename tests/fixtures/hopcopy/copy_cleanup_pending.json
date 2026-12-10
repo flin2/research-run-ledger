@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "copy",
+    "{src_cleanup_pending}",
+    "{dst}",
+    "--run",
+    "{run}",
+    "--project",
+    "{project}",
+    "--request-id",
+    "{request}",
+    "--json"
+  ],
+  "stdout_lines": [
+    "{\"schema\":1,\"ok\":false,\"result\":{\"outcome\":\"published\",\"attempt\":\"attempt-1\",\"request_id\":\"{request-id}\",\"route\":\"direct\",\"route_reason\":\"small_payload\",\"source\":{\"site\":\"compute\",\"path\":\"{src}\"},\"destination\":{\"site\":\"workstation\",\"path\":\"{dst}\"},\"phase\":\"published\",\"cleanup\":\"pending\",\"receipt\":{\"schema\":1,\"attempt\":\"attempt-1\",\"origin\":{\"workstation\":\"localhost\",\"actor\":{\"kind\":\"script\",\"login\":\"example\",\"host\":\"localhost\",\"tool\":null,\"session\":null,\"model\":null}},\"source\":{\"site\":\"compute\",\"path\":\"{src}\",\"account\":\"example\",\"host\":\"localhost\"},\"destination\":{\"site\":\"workstation\",\"path\":\"{dst}\",\"account\":\"example\",\"host\":\"localhost\"},\"manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"file_count\":1,\"byte_count\":3,\"verified_at\":\"2026-01-01T00:00:00Z\",\"read_only\":false},\"next\":\"hopcopy cleanup attempt-1\"},\"error\":{\"code\":\"cleanup_pending\",\"message\":\"work directory {work-path} was kept: could not finish removing tombstone: [Errno 5] injected removal failure\",\"retry\":false,\"fix\":\"hopcopy cleanup attempt-1\"}}"
+  ],
+  "exit": 6
+}

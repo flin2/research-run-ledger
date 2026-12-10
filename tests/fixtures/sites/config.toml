@@ -1,0 +1,28 @@
+# Copyright (C) 2026 Feng Lin
+# SPDX-License-Identifier: GPL-3.0-or-later
+[alias]
+cluster1 = "cluster1-gw"              # this workstation's SSH alias for the site, if not the site file's
+
+[store]
+home = "local"                        # the default: the store is on this machine
+path = "$HOME/.local/share/rrun"
+# home = "storehost"                  # or the key of the site file for the machine that holds the store
+
+[transfer]
+# command = ["hopcopy"]               # optional; without it, and with no site limit set, the ledger moves every file itself over SSH
+
+[backup]
+targets = ["dir:/path/to/backup/rrun", "rclone:REMOTE:PATH"]   # a directory, or an rclone remote
+# off_disk = ["dir:/mnt/second-disk/rrun"]                     # directories to count as off the home disk; rclone targets always do
+keep = { daily = 31, weekly_months = 6, monthly = "all" }
+warn_after_hours = 36
+
+[retention]                         # opt-in; unset keeps everything
+journal_days = 45
+reply_days = 45
+watch_log_days = 90
+
+[kinds.production]                  # likewise [kinds.validation], [kinds.probe], or a kind of your own
+expect_required = true
+suggest_clean_after_days = 14
+# record_days = 180                 # opt-in removal of records of cleaned runs

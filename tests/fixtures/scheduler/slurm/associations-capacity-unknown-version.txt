@@ -1,0 +1,1 @@
+cluster1|research|alice|general|normal|100|20|50|2-00:00:00

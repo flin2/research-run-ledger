@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "resume",
+    "{attempt_already_published}",
+    "--json"
+  ],
+  "stdout_lines": [
+    "{\"schema\":1,\"ok\":true,\"result\":{\"outcome\":\"published\",\"attempt\":\"attempt-1\",\"request_id\":\"{request-id}\",\"route\":\"direct\",\"route_reason\":\"small_payload\",\"source\":{\"site\":\"compute\",\"path\":\"{src}\"},\"destination\":{\"site\":\"workstation\",\"path\":\"{dst}\"},\"phase\":\"cleaned\",\"cleanup\":\"done\",\"receipt\":{\"attempt\":\"attempt-1\",\"byte_count\":3,\"destination\":{\"account\":\"example\",\"host\":\"localhost\",\"path\":\"{dst}\",\"site\":\"workstation\"},\"file_count\":1,\"manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"origin\":{\"actor\":{\"host\":\"localhost\",\"kind\":\"script\",\"login\":\"example\",\"model\":null,\"session\":null,\"tool\":null},\"workstation\":\"localhost\"},\"read_only\":false,\"schema\":1,\"source\":{\"account\":\"example\",\"host\":\"localhost\",\"path\":\"{src}\",\"site\":\"compute\"},\"verified_at\":\"2026-01-01T00:00:00Z\"},\"next\":null},\"error\":null}"
+  ],
+  "exit": 0
+}

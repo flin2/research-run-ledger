@@ -1,0 +1,1 @@
+PartitionName=general AllowGroups=ALL MaxTime=2-00:00:00 MaxNodes=4 State=UP

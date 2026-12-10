@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+schema = 1
+
+[site]
+key = "example-torque"
+user = "alice"
+hostnames = ["torque.example.org"]
+
+[ssh]
+alias = "example-torque"
+python = "/usr/bin/python3"
+
+[scheduler]
+driver = "torque"
+
+[storage]
+root = "/scratch/$USER/rrun"
+scratch = { default = "/scratch/$USER/rrun-scratch" }
+
+[submit.defaults]
+queue = "batch"
+
+[capabilities]
+# Set this when the site requires you to verify that all writers have stopped before clean.
+attest_writers_stopped = true

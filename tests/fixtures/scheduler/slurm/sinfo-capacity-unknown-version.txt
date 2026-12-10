@@ -1,0 +1,2 @@
+general*|idle|4
+general*|alloc|2

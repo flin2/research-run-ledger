@@ -1,0 +1,4 @@
+Queue: general
+    queue_type = Execution
+    max_running = 50
+    enabled = True

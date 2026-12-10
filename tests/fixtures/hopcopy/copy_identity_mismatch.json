@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "copy",
+    "{src_identity_mismatch}",
+    "{dst}",
+    "--run",
+    "{run}",
+    "--project",
+    "{project}",
+    "--request-id",
+    "{request}",
+    "--json"
+  ],
+  "stdout_lines": [
+    "{\"schema\":1,\"ok\":false,\"result\":null,\"error\":{\"code\":\"identity_mismatch\",\"message\":\"site identity mismatch: expected user 'example-fixture', hostnames ['*']; saw user 'example', host 'localhost'\",\"retry\":false,\"fix\":\"check [site] user and hostnames in the site file\"}}"
+  ],
+  "exit": 3
+}

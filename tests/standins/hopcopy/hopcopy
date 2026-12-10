@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Feng Lin
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""HopCopy stand-in for tests."""
+
+import json
+import os
+from pathlib import Path
+import sys
+
+from local_copy import local_copy, reply
+
+FIXTURES = Path(__file__).resolve().parents[2] / "fixtures/hopcopy"
+
+
+def replay(argv):
+    values = json.loads(os.environ.get("RRUN_HOPCOPY_VALUES", "{}"))
+    for path in sorted(FIXTURES.glob("*.json")):
+        if path.name == "caller_contract.json":
+            continue
+        case = json.loads(path.read_text())
+        try:
+            expected = [arg.format_map(values) for arg in case["argv"]]
+        except KeyError:
+            continue
+        if argv == expected:
+            for line in case["stdout_lines"]:
+                print(line)
+            return case["exit"]
+    print(
+        json.dumps(
+            {
+                "schema": 1,
+                "ok": False,
+                "result": None,
+                "error": {"code": "usage", "message": f"Unmatched arguments: {argv!r}", "retry": False, "fix": None},
+            }
+        )
+    )
+    return 2
+
+
+def main(argv):
+    mode = os.environ.get("RRUN_HOPCOPY_MODE", "replay")
+    if mode == "replay":
+        return replay(argv)
+    if mode == "local":
+        return local_copy(argv)
+    return reply(None, 2, "usage", f"Unknown stand-in mode: {mode!r}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

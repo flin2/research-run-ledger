@@ -1,0 +1,144 @@
+# Copyright (C) 2026 Feng Lin
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Command-line entry point for ResearchRunLedger."""
+
+import argparse
+import sys
+from collections.abc import Sequence
+
+from rrun import __version__
+from rrun.codes import LedgerError, to_tool_error
+from rrun.commands import actions, admin, clean, fetch, inspect, reads, reconcile, resubmit, retention, submit, wait
+from rrun.commands import backup, restore
+from rrun.commands import events, service
+from rrun.commands import guard
+from rrun.commands import report
+from rrun.common.output import ToolError, render_result
+from rrun.common.runner import ToolArgumentParser, run
+
+
+def _options(parser: ToolArgumentParser) -> None:
+    parser.formatter_class = argparse.RawDescriptionHelpFormatter
+    parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    parser.add_argument("--actor", default=argparse.SUPPRESS)
+
+
+def _parser() -> ToolArgumentParser:
+    parser = ToolArgumentParser(
+        prog="rrun",
+        description="Record and inspect research runs.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="rrun site ls\nrrun ls --all",
+    )
+    parser.add_argument("--version", action="version", version=f"rrun {__version__}")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--actor")
+    commands = parser.add_subparsers(dest="command")
+    serve = commands.add_parser("serve", epilog="rrun serve")
+    serve.set_defaults(handler=admin.serve, renderer=render_result)
+    for group, entries in {
+        "project": (
+            ("init", admin.project_init, "rrun project init --key example-project --site example-cluster"),
+            ("show", admin.project_show, "rrun project show"),
+        ),
+        "site": (
+            ("ls", admin.site_ls, "rrun site ls"),
+            ("show", admin.site_show, "rrun site show example-cluster"),
+            ("check", inspect.site_check, "rrun site check example-cluster"),
+        ),
+        "config": (("show", admin.config_show, "rrun config show --site example-cluster"),),
+        "store": (("stats", admin.store_stats, "rrun store stats"),),
+        "repair": (
+            ("spool", admin.repair_spool, "rrun repair spool"),
+            ("replay", admin.repair_replay, "rrun repair replay"),
+            ("not-needed", actions.action, "rrun repair not-needed ./hello --reason 'Results already reviewed'"),
+        ),
+    }.items():
+        parent = commands.add_parser(group, epilog=entries[0][2])
+        _options(parent)
+        children = parent.add_subparsers(dest=group + "_command")
+        for name, handler, example in entries:
+            child = children.add_parser(name, epilog=example)
+            _options(child)
+            child.set_defaults(handler=handler, renderer=render_result)
+            if group == "project" and name == "init":
+                child.add_argument("--key")
+                child.add_argument("--site")
+            elif group == "site" and name in {"show", "check"}:
+                child.add_argument("site")
+                if name == "check":
+                    child.add_argument("--job", action="store_true")
+            elif group == "config":
+                child.add_argument("--site")
+            elif group == "repair" and name == "not-needed":
+                child.add_argument("run")
+                child.add_argument("--reason", required=True)
+                child.set_defaults(action="not_needed")
+            elif group == "repair" and name == "spool":
+                child.add_argument("--resolve")
+                child.add_argument("--reason")
+            elif group == "repair" and name == "replay":
+                child.add_argument("--close", action="store_true")
+                child.add_argument("--reason")
+    # Each command module registers its own top-level commands (inspect/observe-commands, inspect/wait, inspect/reads).
+    for module in (inspect, wait, reads, submit, reconcile, fetch, actions, resubmit, clean, retention):
+        module.add_commands(commands, _options)
+    events.add_commands(commands, _options)
+    guard.add_commands(commands, _options)
+    report.add_commands(commands, _options)
+    service.add_commands(commands, _options)
+    backup.add_commands(commands, _options)
+    restore.add_commands(commands, _options)
+    commands.add_parser("mcp", help="Serve MCP over standard input and output", epilog="rrun mcp")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse a command and run it under the common output contract."""
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    separator = arguments.index("--") if "--" in arguments else len(arguments)
+    json_output = "--json" in arguments[:separator]
+    parser = _parser()
+    try:
+        if separator < len(arguments):
+            # The exec argument vector begins after -- and stays outside argparse.
+            try:
+                prefix, extra = parser.parse_known_args(arguments[:separator])
+            except ToolError:
+                prefix, extra = None, []
+            if prefix is not None and prefix.command == "exec" and not extra:
+                args = prefix
+                args.argv = arguments[separator + 1 :]
+            else:
+                args = parser.parse_args(arguments)
+        else:
+            args = parser.parse_args(arguments)
+    except ToolError as exc:
+        return run(lambda error=exc: _raise(error), json_output=json_output)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+
+    if args.command == "mcp":
+        from rrun.mcp.server import serve
+
+        return serve()
+    if args.command == "events" and args.follow:
+        return events.follow(args)
+
+    def dispatch():
+        try:
+            if args.command == "serve" and json_output:
+                raise ToolError("usage", "serve does not accept --json", exit_class="usage")
+            if not hasattr(args, "handler"):
+                raise ToolError("usage", parser.format_help().rstrip(), exit_class="usage", fix="rrun --help")
+            if args.command == "exec" and not hasattr(args, "argv"):
+                raise ToolError("usage", "exec requires -- before the command", exit_class="usage")
+            return args.handler(args)
+        except LedgerError as exc:
+            raise to_tool_error(exc) from exc
+
+    return run(dispatch, json_output=json_output, render=getattr(args, "renderer", None))
+
+
+def _raise(exc: ToolError) -> None:
+    raise exc

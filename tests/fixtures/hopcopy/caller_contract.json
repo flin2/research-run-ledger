@@ -1,0 +1,1069 @@
+{
+  "commands": {
+    "cleanup": {
+      "flags": [
+        "--abandon",
+        "--json",
+        "--reason"
+      ],
+      "result": {
+        "abandoned": "boolean",
+        "attempt": "string",
+        "cleanup": "string",
+        "owned": {
+          "items": {
+            "fields": {
+              "kind": "string",
+              "location": "string",
+              "side": "string",
+              "state": "string"
+            },
+            "nullable": false,
+            "type": "object"
+          },
+          "nullable": false,
+          "type": "array"
+        }
+      }
+    },
+    "copy": {
+      "flags": [
+        "--actor",
+        "--direct",
+        "--files-from",
+        "--if-exists",
+        "--json",
+        "--only",
+        "--plan",
+        "--project",
+        "--read-only",
+        "--reason",
+        "--request-id",
+        "--run",
+        "--yes-large"
+      ],
+      "result": {
+        "attempt": "string|null",
+        "cleanup": "string",
+        "destination": {
+          "fields": {
+            "path": "string",
+            "site": "string"
+          },
+          "nullable": false,
+          "type": "object"
+        },
+        "next": "string|null",
+        "outcome": "string|null",
+        "phase": "string|null",
+        "receipt": {
+          "fields": {
+            "attempt": "string",
+            "byte_count": "integer",
+            "destination": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "file_count": "integer",
+            "manifest_sha256": "string",
+            "origin": {
+              "fields": {
+                "actor": {
+                  "fields": {
+                    "host": "string",
+                    "kind": "string",
+                    "login": "string",
+                    "model": "string|null",
+                    "session": "string|null",
+                    "tool": "string|null"
+                  },
+                  "nullable": false,
+                  "type": "object"
+                },
+                "workstation": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "read_only": "boolean",
+            "schema": "integer",
+            "source": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "verified_at": "string"
+          },
+          "nullable": true,
+          "type": "object"
+        },
+        "request_id": "string|null",
+        "route": "string|null",
+        "route_reason": "string|null",
+        "source": {
+          "fields": {
+            "path": "string",
+            "site": "string"
+          },
+          "nullable": false,
+          "type": "object"
+        }
+      }
+    },
+    "copy --plan": {
+      "flags": [
+        "--actor",
+        "--direct",
+        "--files-from",
+        "--if-exists",
+        "--json",
+        "--only",
+        "--plan",
+        "--project",
+        "--read-only",
+        "--reason",
+        "--request-id",
+        "--run",
+        "--yes-large"
+      ],
+      "result": {
+        "attempt": "string|null",
+        "cleanup": "string",
+        "destination": {
+          "fields": {
+            "path": "string",
+            "site": "string"
+          },
+          "nullable": false,
+          "type": "object"
+        },
+        "next": "string|null",
+        "outcome": "string|null",
+        "phase": "string|null",
+        "plan": {
+          "fields": {
+            "bytes": "integer",
+            "direct_max_bytes": "integer",
+            "ends": {
+              "fields": {
+                "destination": {
+                  "fields": {
+                    "account": "string",
+                    "host": "string",
+                    "site": "string"
+                  },
+                  "nullable": false,
+                  "type": "object"
+                },
+                "source": {
+                  "fields": {
+                    "account": "string",
+                    "host": "string",
+                    "site": "string"
+                  },
+                  "nullable": false,
+                  "type": "object"
+                }
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "files": "integer",
+            "publication_method": "string|null",
+            "route_reason_detail": "string|null",
+            "shape": "string",
+            "space": {
+              "items": {
+                "fields": {
+                  "device": "integer|null",
+                  "free_bytes": "integer|null",
+                  "free_inodes": "integer|null",
+                  "known": "boolean",
+                  "need_bytes": "integer",
+                  "need_inodes": "integer",
+                  "paths": {
+                    "items": "string",
+                    "nullable": false,
+                    "type": "array"
+                  }
+                },
+                "nullable": false,
+                "type": "object"
+              },
+              "nullable": false,
+              "type": "array"
+            },
+            "work": {
+              "fields": {
+                "destination": {
+                  "fields": {
+                    "parent": "string",
+                    "space": {
+                      "fields": {
+                        "device": "integer|null",
+                        "free_bytes": "integer|null",
+                        "free_inodes": "integer|null",
+                        "known": "boolean"
+                      },
+                      "nullable": false,
+                      "type": "object"
+                    }
+                  },
+                  "nullable": true,
+                  "type": "object"
+                },
+                "source": {
+                  "fields": {
+                    "parent": "string",
+                    "space": {
+                      "fields": {
+                        "device": "integer|null",
+                        "free_bytes": "integer|null",
+                        "free_inodes": "integer|null",
+                        "known": "boolean"
+                      },
+                      "nullable": false,
+                      "type": "object"
+                    }
+                  },
+                  "nullable": true,
+                  "type": "object"
+                }
+              },
+              "nullable": false,
+              "type": "object"
+            }
+          },
+          "nullable": false,
+          "type": "object"
+        },
+        "receipt": {
+          "fields": {
+            "attempt": "string",
+            "byte_count": "integer",
+            "destination": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "file_count": "integer",
+            "manifest_sha256": "string",
+            "origin": {
+              "fields": {
+                "actor": {
+                  "fields": {
+                    "host": "string",
+                    "kind": "string",
+                    "login": "string",
+                    "model": "string|null",
+                    "session": "string|null",
+                    "tool": "string|null"
+                  },
+                  "nullable": false,
+                  "type": "object"
+                },
+                "workstation": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "read_only": "boolean",
+            "schema": "integer",
+            "source": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "verified_at": "string"
+          },
+          "nullable": true,
+          "type": "object"
+        },
+        "request_id": "string|null",
+        "route": "string|null",
+        "route_reason": "string|null",
+        "source": {
+          "fields": {
+            "path": "string",
+            "site": "string"
+          },
+          "nullable": false,
+          "type": "object"
+        }
+      }
+    },
+    "follow": {
+      "flags": [
+        "--json"
+      ],
+      "result": {
+        "attempt": "string|null",
+        "cleanup": "string",
+        "destination": {
+          "fields": {
+            "path": "string",
+            "site": "string"
+          },
+          "nullable": false,
+          "type": "object"
+        },
+        "next": "string|null",
+        "outcome": "string|null",
+        "phase": "string|null",
+        "receipt": {
+          "fields": {
+            "attempt": "string",
+            "byte_count": "integer",
+            "destination": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "file_count": "integer",
+            "manifest_sha256": "string",
+            "origin": {
+              "fields": {
+                "actor": {
+                  "fields": {
+                    "host": "string",
+                    "kind": "string",
+                    "login": "string",
+                    "model": "string|null",
+                    "session": "string|null",
+                    "tool": "string|null"
+                  },
+                  "nullable": false,
+                  "type": "object"
+                },
+                "workstation": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "read_only": "boolean",
+            "schema": "integer",
+            "source": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "verified_at": "string"
+          },
+          "nullable": true,
+          "type": "object"
+        },
+        "request_id": "string|null",
+        "route": "string|null",
+        "route_reason": "string|null",
+        "source": {
+          "fields": {
+            "path": "string",
+            "site": "string"
+          },
+          "nullable": false,
+          "type": "object"
+        }
+      }
+    },
+    "inspect": {
+      "flags": [
+        "--json"
+      ],
+      "result": {
+        "attempt": "string",
+        "ends": {
+          "fields": {
+            "destination": {
+              "fields": {
+                "account": "string|null",
+                "host": "string|null",
+                "reachable": "boolean",
+                "site": "string",
+                "work": {
+                  "items": {
+                    "fields": {
+                      "owned": "boolean|null",
+                      "path": "string",
+                      "present": "boolean|null"
+                    },
+                    "nullable": false,
+                    "type": "object"
+                  },
+                  "nullable": false,
+                  "type": "array"
+                }
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "source": {
+              "fields": {
+                "account": "string|null",
+                "host": "string|null",
+                "reachable": "boolean",
+                "site": "string",
+                "work": {
+                  "items": {
+                    "fields": {
+                      "owned": "boolean|null",
+                      "path": "string",
+                      "present": "boolean|null"
+                    },
+                    "nullable": false,
+                    "type": "object"
+                  },
+                  "nullable": false,
+                  "type": "array"
+                }
+              },
+              "nullable": false,
+              "type": "object"
+            }
+          },
+          "nullable": false,
+          "type": "object"
+        },
+        "next": "string|null",
+        "observed_at": "string",
+        "phase": "string",
+        "publication": {
+          "fields": {
+            "destination": "string|null",
+            "state": "string"
+          },
+          "nullable": false,
+          "type": "object"
+        },
+        "relay_objects": {
+          "items": {
+            "fields": {
+              "object": "string",
+              "present": "boolean|null"
+            },
+            "nullable": false,
+            "type": "object"
+          },
+          "nullable": false,
+          "type": "array"
+        }
+      }
+    },
+    "ls": {
+      "flags": [
+        "--all",
+        "--cursor",
+        "--json",
+        "--min-size",
+        "--needs-attention",
+        "--project",
+        "--since",
+        "--site"
+      ],
+      "result": {
+        "cursor": "string|null",
+        "items": {
+          "items": {
+            "fields": {
+              "attempt": "string",
+              "bytes": "integer|null",
+              "created": "string",
+              "destination": {
+                "fields": {
+                  "path": "string",
+                  "site": "string"
+                },
+                "nullable": false,
+                "type": "object"
+              },
+              "needs_attention": "boolean",
+              "phase": "string",
+              "project": "string|null",
+              "route": "string",
+              "run": "string|null",
+              "source": {
+                "fields": {
+                  "path": "string",
+                  "site": "string"
+                },
+                "nullable": false,
+                "type": "object"
+              },
+              "status": "string"
+            },
+            "nullable": false,
+            "type": "object"
+          },
+          "nullable": false,
+          "type": "array"
+        },
+        "unreadable": {
+          "items": "string",
+          "nullable": false,
+          "type": "array"
+        }
+      }
+    },
+    "owns": {
+      "flags": [
+        "--json"
+      ],
+      "result": {
+        "attempt": "string|null",
+        "contains": {
+          "items": {
+            "fields": {
+              "attempt": "string",
+              "kind": "string",
+              "location": "string",
+              "role": "string|null"
+            },
+            "nullable": false,
+            "type": "object"
+          },
+          "nullable": false,
+          "type": "array"
+        },
+        "evidence": "string|null",
+        "kind": "string|null",
+        "matches": {
+          "items": {
+            "fields": {
+              "attempt": "string",
+              "kind": "string",
+              "role": "string|null"
+            },
+            "nullable": false,
+            "type": "object"
+          },
+          "nullable": false,
+          "type": "array"
+        },
+        "observed_at": "string|null",
+        "owned": "boolean",
+        "path": "string",
+        "role": "string|null",
+        "site": "string",
+        "unreadable": {
+          "items": "string",
+          "nullable": false,
+          "type": "array"
+        }
+      }
+    },
+    "receipt": {
+      "flags": [
+        "--files",
+        "--json"
+      ],
+      "result": {
+        "receipt": {
+          "fields": {
+            "attempt": "string",
+            "byte_count": "integer",
+            "destination": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "file_count": "integer",
+            "manifest_sha256": "string",
+            "origin": {
+              "fields": {
+                "actor": {
+                  "fields": {
+                    "host": "string",
+                    "kind": "string",
+                    "login": "string",
+                    "model": "string|null",
+                    "session": "string|null",
+                    "tool": "string|null"
+                  },
+                  "nullable": false,
+                  "type": "object"
+                },
+                "workstation": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "read_only": "boolean",
+            "schema": "integer",
+            "source": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "verified_at": "string"
+          },
+          "nullable": true,
+          "type": "object"
+        }
+      }
+    },
+    "receipt --files": {
+      "flags": [
+        "--files",
+        "--json"
+      ],
+      "result": {
+        "files": {
+          "items": {
+            "tag": "type",
+            "type": "tagged_union",
+            "variants": {
+              "directory": {
+                "fields": {
+                  "mode": "integer",
+                  "path": "string",
+                  "type": "string"
+                },
+                "nullable": false,
+                "type": "object"
+              },
+              "file": {
+                "fields": {
+                  "mode": "integer",
+                  "path": "string",
+                  "sha256": "string",
+                  "size": "integer",
+                  "type": "string"
+                },
+                "nullable": false,
+                "type": "object"
+              },
+              "symlink": {
+                "fields": {
+                  "path": "string",
+                  "target": "string",
+                  "type": "string"
+                },
+                "nullable": false,
+                "type": "object"
+              }
+            }
+          },
+          "nullable": true,
+          "type": "array"
+        },
+        "receipt": {
+          "fields": {
+            "attempt": "string",
+            "byte_count": "integer",
+            "destination": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "file_count": "integer",
+            "manifest_sha256": "string",
+            "origin": {
+              "fields": {
+                "actor": {
+                  "fields": {
+                    "host": "string",
+                    "kind": "string",
+                    "login": "string",
+                    "model": "string|null",
+                    "session": "string|null",
+                    "tool": "string|null"
+                  },
+                  "nullable": false,
+                  "type": "object"
+                },
+                "workstation": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "read_only": "boolean",
+            "schema": "integer",
+            "source": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "verified_at": "string"
+          },
+          "nullable": true,
+          "type": "object"
+        }
+      }
+    },
+    "resume": {
+      "flags": [
+        "--direct",
+        "--json"
+      ],
+      "result": {
+        "attempt": "string|null",
+        "cleanup": "string",
+        "destination": {
+          "fields": {
+            "path": "string",
+            "site": "string"
+          },
+          "nullable": false,
+          "type": "object"
+        },
+        "next": "string|null",
+        "outcome": "string|null",
+        "phase": "string|null",
+        "receipt": {
+          "fields": {
+            "attempt": "string",
+            "byte_count": "integer",
+            "destination": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "file_count": "integer",
+            "manifest_sha256": "string",
+            "origin": {
+              "fields": {
+                "actor": {
+                  "fields": {
+                    "host": "string",
+                    "kind": "string",
+                    "login": "string",
+                    "model": "string|null",
+                    "session": "string|null",
+                    "tool": "string|null"
+                  },
+                  "nullable": false,
+                  "type": "object"
+                },
+                "workstation": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "read_only": "boolean",
+            "schema": "integer",
+            "source": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "verified_at": "string"
+          },
+          "nullable": true,
+          "type": "object"
+        },
+        "request_id": "string|null",
+        "route": "string|null",
+        "route_reason": "string|null",
+        "source": {
+          "fields": {
+            "path": "string",
+            "site": "string"
+          },
+          "nullable": false,
+          "type": "object"
+        }
+      }
+    },
+    "show": {
+      "flags": [
+        "--json"
+      ],
+      "result": {
+        "attempt": "string",
+        "available_actions": {
+          "items": {
+            "fields": {
+              "action": "string",
+              "command": "string"
+            },
+            "nullable": false,
+            "type": "object"
+          },
+          "nullable": false,
+          "type": "array"
+        },
+        "ends": {
+          "fields": {
+            "destination": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            },
+            "source": {
+              "fields": {
+                "account": "string",
+                "host": "string",
+                "path": "string",
+                "site": "string"
+              },
+              "nullable": false,
+              "type": "object"
+            }
+          },
+          "nullable": false,
+          "type": "object"
+        },
+        "hashes": {
+          "fields": {
+            "archive_sha256": "string|null",
+            "manifest_sha256": "string|null"
+          },
+          "nullable": false,
+          "type": "object"
+        },
+        "next": "string|null",
+        "owned": {
+          "items": {
+            "fields": {
+              "kind": "string",
+              "location": "string",
+              "side": "string",
+              "state": "string"
+            },
+            "nullable": false,
+            "type": "object"
+          },
+          "nullable": false,
+          "type": "array"
+        },
+        "phase": "string",
+        "route": "string",
+        "route_history": {
+          "items": {
+            "fields": {
+              "at": "string",
+              "reason": "string",
+              "route": "string"
+            },
+            "nullable": false,
+            "type": "object"
+          },
+          "nullable": false,
+          "type": "array"
+        },
+        "selection": {
+          "items": "string",
+          "nullable": true,
+          "type": "array"
+        },
+        "sizes": {
+          "fields": {
+            "bytes": "integer|null",
+            "files": "integer|null"
+          },
+          "nullable": false,
+          "type": "object"
+        },
+        "status": "string"
+      }
+    },
+    "site check": {
+      "flags": [
+        "--json",
+        "--roundtrip",
+        "--with"
+      ],
+      "result": {
+        "checks": {
+          "items": {
+            "fields": {
+              "detail": "string",
+              "fix": "string|null",
+              "name": "string",
+              "ok": "boolean"
+            },
+            "nullable": false,
+            "type": "object"
+          },
+          "nullable": false,
+          "type": "array"
+        },
+        "observed_at": "string",
+        "site": "string"
+      }
+    },
+    "verify": {
+      "flags": [
+        "--json",
+        "--manifest",
+        "--receipt"
+      ],
+      "result": {
+        "differences": {
+          "items": {
+            "fields": {
+              "kind": "string",
+              "path": "string"
+            },
+            "nullable": false,
+            "type": "object"
+          },
+          "nullable": false,
+          "type": "array"
+        },
+        "match": "boolean",
+        "observed_at": "string",
+        "path": {
+          "fields": {
+            "path": "string",
+            "site": "string"
+          },
+          "nullable": false,
+          "type": "object"
+        }
+      }
+    },
+    "version": {
+      "flags": [
+        "--json"
+      ],
+      "result": {
+        "contract_version": "integer",
+        "conventions_version": "integer",
+        "package_version": "string"
+      }
+    }
+  },
+  "contract_version": 1,
+  "errors": {
+    "already_published": "refused",
+    "archive_invalid": "failed",
+    "attempt_abandoned": "refused",
+    "attempt_not_found": "usage",
+    "attempt_open": "incomplete",
+    "auth": "unreachable",
+    "bad_request": "internal",
+    "busy": "refused",
+    "channel_refused": "internal",
+    "channel_timeout": "internal",
+    "channel_unavailable": "internal",
+    "check_failed": "failed",
+    "cleanup_pending": "incomplete",
+    "config_invalid": "usage",
+    "confirmation_needed": "refused",
+    "credential_timeout": "unreachable",
+    "credential_unavailable": "unreachable",
+    "destination_exists": "refused",
+    "destination_not_writable": "refused",
+    "destination_parent_missing": "refused",
+    "host_key": "unreachable",
+    "identity_mismatch": "refused",
+    "internal": "internal",
+    "interpreter_missing": "unreachable",
+    "interrupted": "interrupted",
+    "no_publication_method": "refused",
+    "no_remote_operand": "usage",
+    "no_space": "refused",
+    "no_work_place": "refused",
+    "not_owner": "refused",
+    "publication_uncertain": "unknown",
+    "rclone_missing": "unreachable",
+    "record_unreadable": "unknown",
+    "record_unsupported": "refused",
+    "relay_unavailable": "unreachable",
+    "remote_missing": "unreachable",
+    "remote_timeout": "unreachable",
+    "request_unreadable": "unknown",
+    "route_not_allowed": "refused",
+    "selection_invalid": "usage",
+    "selection_missing": "refused",
+    "site_unknown": "usage",
+    "source_changed": "failed",
+    "stale_shared_connection": "unreachable",
+    "unknown_op": "internal",
+    "unreachable": "unreachable",
+    "unsupported_source": "refused",
+    "usage": "usage",
+    "verification_mismatch": "failed"
+  },
+  "events": {
+    "progress": {
+      "schema": {
+        "fields": {
+          "attempt": "string",
+          "bytes_done": "integer|null",
+          "bytes_total": "integer|null",
+          "event": "string",
+          "phase": "string",
+          "schema": "integer",
+          "time": "string"
+        },
+        "nullable": false,
+        "type": "object"
+      },
+      "values": [
+        "pack",
+        "transfer",
+        "upload",
+        "download",
+        "unpack",
+        "phase"
+      ]
+    }
+  }
+}

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[store]
+home = "local"
+
+[transfer]
+# Configure HopCopy separately and set transfer.direct_max_bytes in the ledger site file.
+command = ["hopcopy"]

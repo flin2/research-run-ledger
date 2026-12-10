@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "copy",
+    "{src_no_work_place}",
+    "{dst}",
+    "--run",
+    "{run}",
+    "--project",
+    "{project}",
+    "--request-id",
+    "{request}",
+    "--json"
+  ],
+  "stdout_lines": [
+    "{\"schema\":1,\"ok\":false,\"result\":null,\"error\":{\"code\":\"no_work_place\",\"message\":\"no usable work place from [work] parents: no parent was configured\",\"retry\":false,\"fix\":\"add a usable [work] parents entry on the affected site\"}}"
+  ],
+  "exit": 3
+}

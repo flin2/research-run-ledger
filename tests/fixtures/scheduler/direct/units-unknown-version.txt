@@ -1,0 +1,19 @@
+Id=job-a.service
+ActiveState=active
+SubState=running
+Result=success
+ExecMainStatus=0
+ExecMainCode=exited
+ExecMainStartTimestamp=Thu 1970-01-01 00:01:40 UTC
+ExecMainExitTimestamp=
+InvocationID=1234567890abcdef1234567890abcdef
+
+Id=job-b.service
+ActiveState=inactive
+SubState=dead
+Result=exit-code
+ExecMainStatus=2
+ExecMainCode=exited
+ExecMainStartTimestamp=Thu 1970-01-01 00:01:40 UTC
+ExecMainExitTimestamp=Thu 1970-01-01 00:01:50 UTC
+InvocationID=abcdef1234567890abcdef1234567890

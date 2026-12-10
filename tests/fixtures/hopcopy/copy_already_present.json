@@ -1,0 +1,20 @@
+{
+  "argv": [
+    "copy",
+    "{src_already_present}",
+    "{dst}",
+    "--run",
+    "{run}",
+    "--project",
+    "{project}",
+    "--request-id",
+    "{request}",
+    "--json",
+    "--if-exists",
+    "same"
+  ],
+  "stdout_lines": [
+    "{\"schema\":1,\"ok\":true,\"result\":{\"outcome\":\"already_present\",\"attempt\":\"attempt-1\",\"request_id\":\"{request-id}\",\"route\":\"direct\",\"route_reason\":\"small_payload\",\"source\":{\"site\":\"compute\",\"path\":\"{src}\"},\"destination\":{\"site\":\"workstation\",\"path\":\"{dst}\"},\"phase\":\"created\",\"cleanup\":\"none\",\"receipt\":{\"schema\":1,\"attempt\":\"attempt-1\",\"origin\":{\"workstation\":\"localhost\",\"actor\":{\"kind\":\"script\",\"login\":\"example\",\"host\":\"localhost\",\"tool\":null,\"session\":null,\"model\":null}},\"source\":{\"site\":\"compute\",\"path\":\"{src}\",\"account\":\"example\",\"host\":\"localhost\"},\"destination\":{\"site\":\"workstation\",\"path\":\"{dst}\",\"account\":\"example\",\"host\":\"localhost\"},\"manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"file_count\":1,\"byte_count\":3,\"verified_at\":\"2026-01-01T00:00:00Z\",\"read_only\":false},\"next\":null},\"error\":null}"
+  ],
+  "exit": 0
+}

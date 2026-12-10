@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "version",
+    "--json"
+  ],
+  "stdout_lines": [
+    "{\"schema\":1,\"ok\":true,\"result\":{\"package_version\":\"0.1.0.dev0\",\"contract_version\":1,\"conventions_version\":1},\"error\":null}"
+  ],
+  "exit": 0
+}

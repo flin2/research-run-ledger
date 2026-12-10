@@ -1,0 +1,228 @@
+{
+  "conventions_version": 1,
+  "exit_codes": [
+    {
+      "code": 0,
+      "class": "done",
+      "meaning": "Complete and verified"
+    },
+    {
+      "code": 1,
+      "class": "failed",
+      "meaning": "A definite negative result: a job failed or was cancelled, expected outputs unmet, a verification mismatch, a source that changed while copying"
+    },
+    {
+      "code": 2,
+      "class": "usage",
+      "meaning": "Bad arguments or configuration; nothing was contacted or changed"
+    },
+    {
+      "code": 3,
+      "class": "refused",
+      "meaning": "A precondition or policy blocks the action (destination exists, not eligible, busy, no space, confirmation needed); nothing changed"
+    },
+    {
+      "code": 4,
+      "class": "unreachable",
+      "meaning": "A site, the store, the relay or a credential is not available"
+    },
+    {
+      "code": 5,
+      "class": "unknown",
+      "meaning": "The outcome cannot be established from the evidence"
+    },
+    {
+      "code": 6,
+      "class": "incomplete",
+      "meaning": "The result stands but something is still owed: cleanup pending, a write spooled and not yet acknowledged, a site not checked, part not retrieved"
+    },
+    {
+      "code": 7,
+      "class": "deadline",
+      "meaning": "A wait reached its limit; the work continues"
+    },
+    {
+      "code": 9,
+      "class": "internal",
+      "meaning": "A defect in the tool"
+    },
+    {
+      "code": 130,
+      "class": "interrupted",
+      "meaning": "Stopped by a signal"
+    },
+    {
+      "code": 143,
+      "class": "interrupted",
+      "meaning": "Stopped by a signal"
+    }
+  ],
+  "precedence": [
+    "unknown",
+    "unreachable",
+    "failed",
+    "deadline",
+    "incomplete"
+  ],
+  "session_errors": {
+    "unreachable": 4,
+    "auth": 4,
+    "host_key": 4,
+    "stale_shared_connection": 4,
+    "interpreter_missing": 4,
+    "remote_timeout": 4,
+    "identity_mismatch": 3
+  },
+  "envelope": {
+    "keys": [
+      "schema",
+      "ok",
+      "result",
+      "error"
+    ],
+    "schema": 1,
+    "error_keys": [
+      "code",
+      "message",
+      "retry",
+      "fix"
+    ],
+    "code_pattern": "^[a-z][a-z0-9_]*$"
+  },
+  "event": {
+    "required": [
+      "schema",
+      "event"
+    ],
+    "forbidden": [
+      "ok"
+    ],
+    "name_pattern": "^[a-z][a-z0-9_.]*$"
+  },
+  "list": {
+    "keys": [
+      "items",
+      "cursor"
+    ]
+  },
+  "observed_at_pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+  "actor": {
+    "kinds": [
+      "person",
+      "agent",
+      "script",
+      "system"
+    ],
+    "keys": [
+      "kind",
+      "login",
+      "host",
+      "tool",
+      "session",
+      "model"
+    ],
+    "value_items": [
+      "tool",
+      "session",
+      "model",
+      "kind"
+    ],
+    "value_kind_values": [
+      "system"
+    ]
+  },
+  "examples": {
+    "success": {
+      "valid": {
+        "schema": 1,
+        "ok": true,
+        "result": {
+          "version": "1.0"
+        },
+        "error": null
+      },
+      "invalid": {
+        "schema": 1,
+        "ok": true,
+        "error": null
+      },
+      "why": "missing result key"
+    },
+    "error": {
+      "valid": {
+        "schema": 1,
+        "ok": false,
+        "result": {
+          "attempt": "a1"
+        },
+        "error": {
+          "code": "verification_mismatch",
+          "message": "The copied files did not verify.",
+          "retry": false,
+          "fix": null
+        }
+      },
+      "invalid": {
+        "schema": 1,
+        "ok": true,
+        "result": {
+          "attempt": "a1"
+        },
+        "error": {
+          "code": "verification_mismatch",
+          "message": "The copied files did not verify.",
+          "retry": false,
+          "fix": null
+        }
+      },
+      "why": "ok is true while error is present"
+    },
+    "list": {
+      "valid": {
+        "items": [
+          {
+            "key": "cluster1"
+          }
+        ],
+        "cursor": "eyJvZmZzZXQiOjF9"
+      },
+      "invalid": {
+        "items": [
+          {
+            "key": "cluster1"
+          }
+        ]
+      },
+      "why": "missing cursor key"
+    },
+    "event": {
+      "valid": {
+        "schema": 1,
+        "event": "copy.started",
+        "attempt": "a1"
+      },
+      "invalid": {
+        "schema": 1,
+        "event": "copy.started",
+        "ok": true,
+        "attempt": "a1"
+      },
+      "why": "event line contains forbidden ok"
+    }
+  },
+  "site_keys": {
+    "site": [
+      "key",
+      "title",
+      "user",
+      "hostnames",
+      "verified"
+    ],
+    "ssh": [
+      "alias",
+      "fresh_login",
+      "login_shell",
+      "python"
+    ]
+  }
+}

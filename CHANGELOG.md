@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2 — 2026-12-11
+
+- Waiting through `rrun mcp`: a `wait` that fails with an error, such as an unknown site, now ends its waiter record with that error, so a repeated `wait` reports the error instead of a deadline. A stale waiter inside the MCP server is ended instead of killed, and `rrun watch stop` ends such a waiter without signalling the server; before, either could terminate the MCP server.
+
 ## 0.1.1 — 2026-12-10
 
 - Waiting: a detached `wait` with a short `--poll` is no longer judged stale and killed by an identical `wait` while it is still starting; a live waiter now counts as hung only after three polls or 30 seconds, whichever is longer.

@@ -10,6 +10,7 @@ import pwd
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -192,6 +193,58 @@ def test_starting_waiter_with_short_poll_is_not_stale(monkeypatch):
     assert not wait._alive(record)
     record.update(poll=60.0, heartbeat_time=1000.0 - 170)
     assert wait._alive(record)
+
+
+def _watches():
+    return call("watch", "ls")[1]["result"]["items"]
+
+
+def test_mcp_wait_error_ends_its_record_and_a_stale_mcp_owner_is_not_killed(local_site):
+    from rrun.mcp import tools
+
+    # An error inside an MCP wait used to leave an unfinished record owned by the server's own process.
+    arguments = {"items": ["nosuch:1"], "poll": 0.2, "timeout": 2}
+    first = tools.call("wait", arguments, None)
+    assert first["isError"] and first["structuredContent"]["error"]["code"] == "site_unknown"
+    (record,) = _watches()
+    assert record["verdict"] == "ended" and record["embedded"] and record["error"]["code"] == "site_unknown"
+    # A repeated wait reports the error again instead of following the old record to a deadline.
+    again = tools.call("wait", {**arguments, "timeout": 3}, None)
+    assert again["structuredContent"]["error"]["code"] == "site_unknown"
+
+    # A stale unfinished record owned by this process (as by an MCP server) is ended, never signalled.
+    path = wait._path(wait._root(), record["id"])
+    stale = json.loads(path.read_text())
+    stale.update(verdict=None, error=None, heartbeat_time=time.time() - 3600)
+    path.write_text(json.dumps(stale))
+    code, body = call("wait", "nosuch:1", "--poll", "0.2", "--deadline", "2s")
+    assert body["error"]["code"] == "site_unknown"
+    ended = json.loads(path.read_text())
+    assert ended["verdict"] == "ended" and ended["reason"] == "stale"
+
+
+def test_watch_stop_ends_an_mcp_wait_without_a_signal(tmp_path, scheduler, local_site):
+    from rrun.mcp import tools
+
+    release = tmp_path / "release"
+    job = scheduler.command(
+        "sbatch", "--parsable", str(script(tmp_path, f'while [ ! -f "{release}" ]; do sleep 0.1; done'))
+    ).stdout.strip()
+    replies = []
+    arguments = {"items": ["cluster1:" + job], "poll": 0.2, "timeout": 60}
+    thread = threading.Thread(target=lambda: replies.append(tools.call("wait", arguments, None)))
+    thread.start()
+    try:
+        record = until(lambda: next((r for r in _watches() if r["last_observation"]), None), timeout=30)
+        assert record["embedded"] and record["pid"] == os.getpid()
+        assert call("watch", "stop", record["id"])[1]["result"]["verdict"] == "stopped"
+        thread.join(30)
+        assert not thread.is_alive()
+        assert replies[0]["structuredContent"]["error"]["code"] == "wait_stopped"
+    finally:
+        release.touch()
+        thread.join(30)
+        scheduler.wait("slurm", job, "COMPLETED")
 
 
 def test_precedence_and_wait_facts():

@@ -171,6 +171,8 @@ def call(name, arguments, client):
     try:
         with _silence_stdout():
             args = _parser().parse_args(argv)
+            # Commands run inside the server's process; a waiter must never signal it.
+            args._embedded = True
             if "RRUN_ACTOR" not in os.environ and client:
                 name, _version = client
                 if isinstance(name, str):

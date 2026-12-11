@@ -17,6 +17,7 @@ import time
 import uuid
 
 from rrun.client._files import atomic_json, ensure_directory, read_json_object
+from rrun.codes import LedgerError, to_tool_error
 from rrun.commands.admin import _result, build_client
 from rrun.commands.observe import observe_sites
 from rrun.commands.reconcile import reconcile_sites
@@ -209,10 +210,34 @@ def _poll(client, config, request, timeout, expired=False):
     return result
 
 
+# A waiter whose owner stopped without a verdict: its loop raised (the record keeps the error), or it was a stale
+# waiter inside a long-lived process, such as the MCP server, that must not be killed. Followers rerun the wait and
+# so report the outcome themselves.
+_ENDED = "ended"
+
+
+def _error_fields(exc):
+    if isinstance(exc, LedgerError):
+        exc = to_tool_error(exc)
+    if isinstance(exc, ToolError):
+        return {"code": exc.code, "message": exc.message, "exit_class": exc.exit_class}
+    if isinstance(exc, KeyboardInterrupt):
+        return {"code": "interrupted", "message": "Interrupted", "exit_class": "interrupted"}
+    return {"code": "internal", "message": "Command failed internally", "exit_class": "internal"}
+
+
+def _end(watch_id, **fields):
+    with _locked() as root:
+        record = _read(root, watch_id)
+        if record["verdict"] is None:
+            record.update(verdict=_ENDED, heartbeat_time=_now(), **fields)
+            atomic_json(_path(root, watch_id), record)
+
+
 def _update(watch_id, **fields):
     with _locked() as root:
         record = _read(root, watch_id)
-        if record["verdict"] == "stopped":
+        if record["verdict"] in {"stopped", _ENDED}:
             return False
         record.update(fields)
         atomic_json(_path(root, watch_id), record)
@@ -279,6 +304,9 @@ def _owner(record, args, config, client):
             result=result,
         )
         return _read(_root(), watch_id)
+    except BaseException as exc:
+        _end(watch_id, error=_error_fields(exc))
+        raise
     finally:
         stop.set()
         thread.join()
@@ -287,7 +315,7 @@ def _owner(record, args, config, client):
 def _return(record):
     result = record.get("result") or {"watch_id": record["id"], "verdict": record.get("verdict")}
     verdict = record.get("verdict")
-    if verdict == "stopped":
+    if verdict in {"stopped", _ENDED}:
         raise ToolError("wait_stopped", "The waiter was stopped", exit_class="failed", result=result)
     if verdict in {"failed", "unreachable", "unknown", "deadline"}:
         raise ToolError("wait_" + verdict, "Wait ended: " + verdict, exit_class=verdict, result=result)
@@ -336,6 +364,12 @@ def wait(args, _deadline=None):
                         "watch_busy", "Cannot verify the stale waiter's process identity", exit_class="refused"
                     )
                 if _proc_token(stale["pid"]) == token:
+                    if stale.get("embedded"):
+                        # The owner shares a long-lived process with other work; end its record instead of killing it.
+                        stale.pop("alive", None)
+                        stale.update(verdict=_ENDED, heartbeat_time=_now(), reason="stale")
+                        atomic_json(_path(root, stale["id"]), stale)
+                        continue
                     try:
                         os.kill(stale["pid"], signal.SIGKILL)
                     except ProcessLookupError:
@@ -364,6 +398,8 @@ def wait(args, _deadline=None):
                 "exit_code": None,
                 "result": None,
             }
+            if getattr(args, "_embedded", False) and not args.detach:
+                record["embedded"] = True
             if args.detach:
                 log = (root / (watch_id + ".log")).open("ab")
                 command = [sys.executable, "-m", "rrun", "wait", "--_watch", watch_id]
@@ -383,7 +419,9 @@ def wait(args, _deadline=None):
             with _locked() as root:
                 record = _read(root, record["id"])
             if record["verdict"] is not None:
-                if record["verdict"] in {"deadline", "unreachable", "stopped"} and _now() < deadline:
+                if record["verdict"] == _ENDED or (
+                    record["verdict"] in {"deadline", "unreachable", "stopped"} and _now() < deadline
+                ):
                     return wait(args, deadline)
                 return _return(record)
             if not _alive(record):
@@ -401,7 +439,10 @@ def wait(args, _deadline=None):
                     result={"watch_id": record["id"], "verdict": verdict, "items": items},
                 )
             time.sleep(min(0.1, max(0, deadline - _now())))
-    return _return(_owner(record, args, config, client))
+    record = _owner(record, args, config, client)
+    if record["verdict"] == _ENDED:
+        return wait(args, deadline)
+    return _return(record)
 
 
 def watch_ls(args):
@@ -420,6 +461,12 @@ def watch_stop(args):
     with _locked() as root:
         record = _read(root, args.id)
         token = record.get("process_token")
+        if record.get("embedded"):
+            if record.get("verdict") is None:
+                record.update(verdict="stopped", exit_code=143, heartbeat_time=_now())
+                atomic_json(_path(root, args.id), record)
+            record["alive"] = False
+            return record
         owns_process = record.get("verdict") is None and token is not None and _proc_token(record["pid"]) == token
         if owns_process:
             try:

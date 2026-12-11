@@ -58,7 +58,6 @@ def test_scoped_label_with_colon_is_not_a_bare_job(monkeypatch):
     monkeypatch.setattr(inspect, "_run", resolved)
     with pytest.raises(Resolved):
         inspect.job(SimpleNamespace(target="alpha/name:variant"))
-    monkeypatch.setattr(wait, "load_ledger_config", lambda: None)
     monkeypatch.setattr(wait, "build_client", lambda *args: None)
     monkeypatch.setattr(wait, "_resolve", resolved)
     args = SimpleNamespace(_watch=None, items=["alpha/name:variant"], deadline="1s", poll=1)

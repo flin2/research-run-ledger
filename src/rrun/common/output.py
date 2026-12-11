@@ -235,6 +235,8 @@ def _show_text(result: dict) -> str:
         f"  Reason:    {_scalar(result.get('headline_reason'))}",
         "  Facts:",
     ]
+    if "ledger" in result:
+        lines.insert(1, f"  Ledger:    {_scalar(result['ledger'])}")
     for key, value in result.get("facts", {}).items():
         if isinstance(value, dict):
             value = ", ".join(f"{k}={_scalar(v)}" for k, v in value.items() if v is not None)
@@ -250,6 +252,8 @@ def _show_text(result: dict) -> str:
     location = result.get("retrieval_location") or {}
     lines.append(f"  Retrieved: {_scalar(location.get('path')) or 'not retrieved'}")
     lines.append(f"  Next:      {_scalar(result.get('next'))}")
+    for row in result.get("skipped", []):
+        lines.append(f"  Skipped ledger {row['ledger']}: {row['message']}")
     return "\n".join(lines)
 
 

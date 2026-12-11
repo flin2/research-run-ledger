@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -14,7 +15,9 @@ import tempfile
 import uuid
 
 from rrun.codes import LedgerError
+from rrun.client._files import fsync_directory
 from rrun.common.checkpoints import checkpoint
+from rrun.store import open_ledger_database
 from rrun.store.locks import FileLock, install_marker_path, maintenance_lock_path
 from rrun.store.maintenance import _validate_database
 from rrun.store.queries import latest_commit_sequence
@@ -28,19 +31,41 @@ def _validate_copy(path: Path) -> int:
         return latest_commit_sequence(connection)
 
 
-def create_dir_backup(store_dir: Path, target: str) -> dict:
+def _dir_target(target: str, base_target: str | None) -> Path:
+    destination = Path(target[4:]).expanduser()
+    if base_target is not None:
+        base = Path(base_target[4:]).expanduser()
+        parent = base
+        for name in destination.relative_to(base).parts:
+            child = parent / name
+            child.mkdir(exist_ok=True)
+            if child.is_symlink():
+                raise ValueError(f"ledger backup target directory {child} is a symbolic link")
+            fsync_directory(parent)
+            parent = child
+    return destination
+
+
+def create_dir_backup(
+    store_dir: Path,
+    target: str,
+    *,
+    expected_store_id: str | None = None,
+    base_target: str | None = None,
+    write_guard=None,
+) -> dict:
     """Copy, validate, publish and record one directory-target database snapshot."""
     store_dir = Path(store_dir)
-    destination = Path(target[4:]).expanduser()
     database = (store_dir / "store.sqlite3").resolve()
-    with FileLock(maintenance_lock_path(store_dir), fcntl.LOCK_SH):
+    with FileLock(maintenance_lock_path(store_dir), fcntl.LOCK_SH, create_parent=expected_store_id is None):
         if install_marker_path(store_dir).exists():
             raise LedgerError("maintenance", "store installation needs to be resumed")
+        destination = _dir_target(target, base_target)
         descriptor, name = tempfile.mkstemp(prefix=".rrun-backup-", suffix=".tmp", dir=destination)
         os.close(descriptor)
         temporary = Path(name)
         try:
-            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as source:
+            with closing(open_ledger_database(database, expected_store_id, mode="ro")) as source:
                 with closing(sqlite3.connect(temporary)) as copy:
                     source.backup(copy)
             sequence = _validate_copy(temporary)
@@ -57,14 +82,14 @@ def create_dir_backup(store_dir: Path, target: str) -> dict:
             finally:
                 os.close(directory_fd)
             size = (destination / filename).stat().st_size
-            with closing(sqlite3.connect(database, timeout=30)) as connection:
-                with connection:
+            with closing(open_ledger_database(database, expected_store_id, timeout=30)) as connection:
+                with write_guard(connection) if write_guard is not None else connection:
                     connection.execute(
                         "INSERT INTO backups (target, name, commit_seq, created_at, size, verified_at) "
                         "VALUES (?, ?, ?, ?, ?, ?)",
                         (target, filename, sequence, created_at, size, created_at),
                     )
-                copy_manifests(connection, store_dir / "manifests", target)
+                copy_manifests(connection, store_dir / "manifests", target, write_guard=write_guard)
             return {
                 "target": target,
                 "name": filename,
@@ -110,13 +135,21 @@ def _record_manifest(connection: sqlite3.Connection, target: str, digest: str) -
         )
 
 
-def copy_dir_manifest(connection: sqlite3.Connection, manifest_dir: Path, target: str, digest: str) -> None:
+def copy_dir_manifest(
+    connection: sqlite3.Connection,
+    manifest_dir: Path,
+    target: str,
+    digest: str,
+    *,
+    base_target: str | None = None,
+    write_guard=None,
+) -> None:
     """Verify and copy one manifest, recording only a verified destination."""
     from rrun.store.manifests import write_manifest_file
 
     data = _manifest_path(manifest_dir, digest).read_bytes()
     _verified_manifest(data, digest)
-    target_root = Path(target[4:]).expanduser() / "manifests"
+    target_root = _dir_target(target, base_target) / "manifests"
     destination = _manifest_path(target_root, digest)
     try:
         existing = destination.read_bytes()
@@ -126,18 +159,20 @@ def copy_dir_manifest(connection: sqlite3.Connection, manifest_dir: Path, target
     except (OSError, ValueError):
         write_manifest_file(target_root, digest, data)
         _verified_manifest(destination.read_bytes(), digest)
-    _record_manifest(connection, target, digest)
+    if write_guard is None:
+        _record_manifest(connection, target, digest)
+    else:
+        with write_guard(connection):
+            _record_manifest(connection, target, digest)
 
 
-def copy_manifests(connection: sqlite3.Connection, manifest_dir: Path, target: str) -> list[str]:
+def copy_manifests(connection: sqlite3.Connection, manifest_dir: Path, target: str, *, write_guard=None) -> list[str]:
     """Copy all registered manifests to one directory target."""
     copied = []
     for (digest,) in connection.execute("SELECT digest FROM manifests ORDER BY digest").fetchall():
+        copy = copy_dir_manifest if target.startswith("dir:") else copy_remote_manifest
         with connection:
-            if target.startswith("dir:"):
-                copy_dir_manifest(connection, manifest_dir, target, digest)
-            else:
-                copy_remote_manifest(connection, manifest_dir, target, digest)
+            copy(connection, manifest_dir, target, digest, write_guard=write_guard)
         copied.append(digest)
     return copied
 
@@ -174,11 +209,20 @@ def retention_plan(rows: list[dict], today, keep: dict) -> list[str]:
     return [row["name"] for row in ordered if row["name"] not in selected]
 
 
-def prune_dir_backups(store_dir: Path, target: str, keep: dict, today=None) -> list[str]:
+def prune_dir_backups(
+    store_dir: Path,
+    target: str,
+    keep: dict,
+    today=None,
+    *,
+    expected_store_id: str | None = None,
+    preserve_missing: bool = False,
+    write_guard=None,
+) -> list[str]:
     """Remove only recorded backups outside the policy after a verified replacement."""
     today = today or datetime.now(timezone.utc).date()
     database = (Path(store_dir) / "store.sqlite3").resolve()
-    with closing(sqlite3.connect(database, timeout=30)) as connection:
+    with closing(open_ledger_database(database, expected_store_id, timeout=30)) as connection:
         connection.row_factory = sqlite3.Row
         rows = [
             dict(row)
@@ -188,16 +232,29 @@ def prune_dir_backups(store_dir: Path, target: str, keep: dict, today=None) -> l
                 (target,),
             )
         ]
-        deleted = retention_plan(rows, today, keep)
-        for name in deleted:
-            if target.startswith("dir:"):
-                (Path(target[4:]).expanduser() / name).unlink(missing_ok=True)
-            else:
-                _rclone("deletefile", _remote_path(target, name))
-            with connection:
+        deleted = []
+        for name in retention_plan(rows, today, keep):
+            with write_guard(connection) if write_guard is not None else connection:
+                if target.startswith("dir:"):
+                    try:
+                        (Path(target[4:]).expanduser() / name).unlink(missing_ok=not preserve_missing)
+                    except FileNotFoundError:
+                        continue
+                else:
+                    try:
+                        _rclone("deletefile", _remote_path(target, name))
+                    except OSError:
+                        if not preserve_missing:
+                            raise
+                        # rclone versions disagree on the exit code for a missing object. Confirm absence in its parent.
+                        entries = _rclone("lsf", target[7:]).decode().splitlines()
+                        if name in entries or name + "/" in entries:
+                            raise
+                        continue
                 connection.execute(
                     "UPDATE backups SET pruned_at = ? WHERE target = ? AND name = ?", (format_time(), target, name)
                 )
+            deleted.append(name)
         return deleted
 
 
@@ -210,6 +267,22 @@ def _rclone(*args: str) -> bytes:
     if result.returncode:
         raise OSError("rclone {} failed: {}".format(args[0], result.stderr.decode(errors="replace").strip()))
     return result.stdout
+
+
+def _require_remote_directory(target: str) -> None:
+    remote = target[len("rclone:") :]
+    stat = json.loads(_rclone("lsjson", "--stat", remote))
+    if not stat or not stat.get("IsDir"):
+        raise ValueError(f"backup target {target} is not a directory")
+    name, _, path = remote.partition(":")
+    if path.strip("/") and not _rclone("lsf", remote):
+        # Bucket backends may return an empty listing and a directory stat for a missing prefix.
+        parent, _, leaf = path.rstrip("/").rpartition("/")
+        if path.startswith("/") and not parent:
+            parent = "/"
+        entries = _rclone("lsf", "--dirs-only", name + ":" + parent).splitlines()
+        if (leaf + "/").encode() not in entries:
+            raise ValueError(f"backup target directory {target} does not exist")
 
 
 def _local_digest(path: Path) -> tuple[int, str]:
@@ -238,7 +311,9 @@ def _remote_digest(remote: str) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
-def copy_remote_manifest(connection: sqlite3.Connection, manifest_dir: Path, target: str, digest: str) -> None:
+def copy_remote_manifest(
+    connection: sqlite3.Connection, manifest_dir: Path, target: str, digest: str, *, write_guard=None
+) -> None:
     """Copy and verify a manifest on a remote target."""
     source = _manifest_path(manifest_dir, digest)
     _verified_manifest(source.read_bytes(), digest)
@@ -252,21 +327,34 @@ def copy_remote_manifest(connection: sqlite3.Connection, manifest_dir: Path, tar
         _rclone("copyto", str(source), remote)
         if _remote_digest(remote) != expected:
             raise ValueError("remote manifest verification failed")
-    _record_manifest(connection, target, digest)
+    if write_guard is None:
+        _record_manifest(connection, target, digest)
+    else:
+        with write_guard(connection):
+            _record_manifest(connection, target, digest)
 
 
-def create_remote_backup(store_dir: Path, target: str) -> dict:
+def create_remote_backup(
+    store_dir: Path,
+    target: str,
+    *,
+    expected_store_id: str | None = None,
+    base_target: str | None = None,
+    write_guard=None,
+) -> dict:
     """Take a snapshot in scratch and publish it to an rclone target."""
     store_dir = Path(store_dir)
     database = (store_dir / "store.sqlite3").resolve()
-    with FileLock(maintenance_lock_path(store_dir), fcntl.LOCK_SH):
+    with FileLock(maintenance_lock_path(store_dir), fcntl.LOCK_SH, create_parent=expected_store_id is None):
         if install_marker_path(store_dir).exists():
             raise LedgerError("maintenance", "store installation needs to be resumed")
+        if base_target is not None:
+            _require_remote_directory(base_target)
         descriptor, name = tempfile.mkstemp(prefix="rrun-backup-", suffix=".sqlite3")
         os.close(descriptor)
         temporary = Path(name)
         try:
-            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as source:
+            with closing(open_ledger_database(database, expected_store_id, mode="ro")) as source:
                 with closing(sqlite3.connect(temporary)) as copy:
                     source.backup(copy)
             sequence = _validate_copy(temporary)
@@ -279,14 +367,14 @@ def create_remote_backup(store_dir: Path, target: str) -> dict:
             _rclone("copyto", str(temporary), remote)
             if _remote_digest(remote) != expected:
                 raise ValueError("remote backup verification failed")
-            with closing(sqlite3.connect(database, timeout=30)) as connection:
-                with connection:
+            with closing(open_ledger_database(database, expected_store_id, timeout=30)) as connection:
+                with write_guard(connection) if write_guard is not None else connection:
                     connection.execute(
                         "INSERT INTO backups (target, name, commit_seq, created_at, size, verified_at) "
                         "VALUES (?, ?, ?, ?, ?, ?)",
                         (target, filename, sequence, created_at, expected[0], created_at),
                     )
-                copy_manifests(connection, store_dir / "manifests", target)
+                copy_manifests(connection, store_dir / "manifests", target, write_guard=write_guard)
             return {
                 "target": target,
                 "name": filename,

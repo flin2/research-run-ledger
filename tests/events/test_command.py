@@ -30,7 +30,7 @@ def test_follow_interrupt_and_resume(monkeypatch, capsys, sig):
     records = [{"cursor": str(i), "kind": "changed"} for i in range(1, 4)]
     available = []
 
-    def query(args, operation, values):
+    def query(operation, values):
         start = int(values["cursor"] or 0)
         items = [item for item in available if int(item["cursor"]) > start][: values["limit"]]
         return {"items": items, "next_cursor": items[-1]["cursor"] if items else values["cursor"]}
@@ -41,7 +41,7 @@ def test_follow_interrupt_and_resume(monkeypatch, capsys, sig):
         else:
             os.kill(os.getpid(), sig)
 
-    monkeypatch.setattr(events, "_query", query)
+    monkeypatch.setattr(events, "read_query", lambda args: query)
     monkeypatch.setattr(events.time, "sleep", sleep)
     assert main(["events", "--follow", "--interval", "0.01"]) == 128 + sig
     first = lines(capsys)
@@ -57,13 +57,13 @@ def test_follow_interrupt_and_resume(monkeypatch, capsys, sig):
 def test_follow_unreachable_retains_cursor(monkeypatch, capsys):
     calls = []
 
-    def query(args, operation, values):
+    def query(operation, values):
         calls.append(True)
         if len(calls) == 1:
             return {"items": [{"cursor": "one", "kind": "x"}], "next_cursor": "one"}
         raise LedgerError("store_unreachable", "offline")
 
-    monkeypatch.setattr(events, "_query", query)
+    monkeypatch.setattr(events, "read_query", lambda args: query)
     monkeypatch.setattr(events.time, "sleep", lambda delay: None)
     assert main(["events", "--follow"]) == 4
     output = lines(capsys)
@@ -72,7 +72,9 @@ def test_follow_unreachable_retains_cursor(monkeypatch, capsys):
 
 
 def test_signal_during_write_keeps_emitted_cursor(monkeypatch, capsys):
-    monkeypatch.setattr(events, "_query", lambda args, operation, values: {"items": [{"cursor": "one", "kind": "x"}]})
+    monkeypatch.setattr(
+        events, "read_query", lambda args: lambda op, values: {"items": [{"cursor": "one", "kind": "x"}]}
+    )
     write = events.write_event
 
     def write_and_interrupt(*args, **kwargs):

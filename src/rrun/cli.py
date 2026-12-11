@@ -10,7 +10,7 @@ from rrun import __version__
 from rrun.codes import LedgerError, to_tool_error
 from rrun.commands import actions, admin, clean, fetch, inspect, reads, reconcile, resubmit, retention, submit, wait
 from rrun.commands import backup, restore
-from rrun.commands import events, service
+from rrun.commands import events, ledger, service
 from rrun.commands import guard
 from rrun.commands import report
 from rrun.common.output import ToolError, render_result
@@ -21,6 +21,7 @@ def _options(parser: ToolArgumentParser) -> None:
     parser.formatter_class = argparse.RawDescriptionHelpFormatter
     parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     parser.add_argument("--actor", default=argparse.SUPPRESS)
+    parser.add_argument("--ledger", metavar="NAME", default=argparse.SUPPRESS)
 
 
 def _parser() -> ToolArgumentParser:
@@ -28,13 +29,23 @@ def _parser() -> ToolArgumentParser:
         prog="rrun",
         description="Record and inspect research runs.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="rrun site ls\nrrun ls --all",
+        epilog="rrun site ls\nrrun --ledger default ls --all",
     )
     parser.add_argument("--version", action="version", version=f"rrun {__version__}")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--actor")
+    parser.add_argument("--ledger", metavar="NAME", help="select default, NAME or NAME-ID")
     commands = parser.add_subparsers(dest="command")
-    serve = commands.add_parser("serve", epilog="rrun serve")
+    serve = commands.add_parser(
+        "serve",
+        epilog="rrun serve\nrrun serve --ledger example-project --store-id 89abcdef0123456789abcdef01234567"
+        " --existing-only",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    serve.add_argument("--ledger", metavar="NAME", default=argparse.SUPPRESS, help="serve default or a managed ledger")
+    serve.add_argument("--store-id", metavar="ID", help="require this exact store ID")
+    serve.add_argument("--existing-only", action="store_true", help="require an existing database")
+    serve.add_argument("--recover-project", metavar="PROJECT_ID", help=argparse.SUPPRESS)
     serve.set_defaults(handler=admin.serve, renderer=render_result)
     for group, entries in {
         "project": (
@@ -46,11 +57,14 @@ def _parser() -> ToolArgumentParser:
             ("show", admin.site_show, "rrun site show example-cluster"),
             ("check", inspect.site_check, "rrun site check example-cluster"),
         ),
-        "config": (("show", admin.config_show, "rrun config show --site example-cluster"),),
+        "config": (
+            ("show", admin.config_show, "rrun config show --site example-cluster\nrrun config show --ledger default"),
+        ),
         "store": (("stats", admin.store_stats, "rrun store stats"),),
         "repair": (
             ("spool", admin.repair_spool, "rrun repair spool"),
             ("replay", admin.repair_replay, "rrun repair replay"),
+            ("diverged", admin.repair_diverged, "rrun repair diverged --accept --reason 'Selected synced copy'"),
             ("not-needed", actions.action, "rrun repair not-needed ./hello --reason 'Results already reviewed'"),
         ),
     }.items():
@@ -77,6 +91,9 @@ def _parser() -> ToolArgumentParser:
             elif group == "repair" and name == "spool":
                 child.add_argument("--resolve")
                 child.add_argument("--reason")
+            elif group == "repair" and name == "diverged":
+                child.add_argument("--accept", action="store_true", help="set aside local writes and accept the ledger")
+                child.add_argument("--reason", help="record why the current ledger was selected")
             elif group == "repair" and name == "replay":
                 child.add_argument("--close", action="store_true")
                 child.add_argument("--reason")
@@ -87,6 +104,7 @@ def _parser() -> ToolArgumentParser:
     guard.add_commands(commands, _options)
     report.add_commands(commands, _options)
     service.add_commands(commands, _options)
+    ledger.add_commands(commands, _options)
     backup.add_commands(commands, _options)
     restore.add_commands(commands, _options)
     commands.add_parser("mcp", help="Serve MCP over standard input and output", epilog="rrun mcp")
@@ -121,7 +139,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "mcp":
         from rrun.mcp.server import serve
 
-        return serve()
+        return serve(args.ledger)
     if args.command == "events" and args.follow:
         return events.follow(args)
 

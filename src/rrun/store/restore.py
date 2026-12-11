@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Restore and verify backed-up store snapshots."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 import re
 import shutil
 import sqlite3
 
-from rrun.store import _sqlite_is_busy
+from rrun.codes import LedgerError
+from rrun.model.ids import is_store_id
+from rrun.sites.project import ignore_ledger_directory, is_ledger_name
+from rrun.store import _sqlite_is_busy, check_store_identity, open_ledger_database
 from rrun.store.backup import _rclone, _remote_path, _validate_copy, _verified_manifest
 from rrun.store.manifests import write_manifest_file
 
@@ -17,31 +20,57 @@ _BACKUP_NAME = re.compile(r"rrun-([0-9]{8}T[0-9]{12}Z)-(0|[1-9][0-9]*)-[0-9a-f]{
 _MANIFEST_NAME = re.compile(r"([0-9a-f]{2})/([0-9a-f]{64})\.jsonl\.gz")
 
 
-def select_backup(root, targets, name=None):
-    """Select an explicit file, a recorded backup, or a target file after disk loss."""
+def _check_default_source(source, targets):
+    bases = {Path(target[4:]).expanduser().absolute() for target in targets if target.startswith("dir:")}
+    ledger_dirs = {base / "ledgers" for base in bases}
+    ledger_dirs |= {directory.resolve() for directory in ledger_dirs}
+    bases |= {base.resolve() for base in bases}
+    for path in (source.absolute(), source.resolve()):
+        name, _, store_id = path.parent.name.rpartition("-")
+        managed_layout = path.parent.parent.name == "ledgers" and is_ledger_name(name) and is_store_id(store_id)
+        if any(path.is_relative_to(directory) for directory in ledger_dirs) or (
+            managed_layout and path.parent not in bases
+        ):
+            raise ValueError("a project ledger's backup cannot restore the default ledger")
+
+
+def select_backup(root, targets, name=None, *, expected_store_id=None, default_ledger=False):
+    """Select an explicit file, a recorded backup, or a target file after losing local records."""
     if name and Path(name).is_file():
+        if default_ledger:
+            _check_default_source(Path(name), targets)
         source = Path(name).resolve()
         return {"target": "dir:" + str(source.parent), "name": source.name, "commit_seq": None}
     if not targets:
         raise ValueError("no backup targets are configured")
     database = (Path(root) / "store.sqlite3").resolve()
     try:
-        return _recorded_backup(database, targets, name)
-    except sqlite3.Error as exc:
+        selected = _select_with_database(database, targets, name, expected_store_id, default_ledger)
+    except (sqlite3.Error, LedgerError) as exc:
+        if isinstance(exc, LedgerError) and exc.code != "ledger_missing":
+            raise
         if isinstance(exc, sqlite3.OperationalError) and _sqlite_is_busy(exc):
             raise
-        return _discover_backup(targets, name)
+        selected = _discover_backup(targets, name)
+    if default_ledger and selected["target"].startswith("dir:"):
+        source = Path(selected["target"][4:]).expanduser() / selected["name"]
+        _check_default_source(source, targets)
+    return selected
 
 
-def _recorded_backup(database, targets, name):
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+def _select_with_database(database, targets, name, expected_store_id, default_ledger):
+    project_ledger = expected_store_id is not None and not default_ledger
+    with closing(open_ledger_database(database, None, mode="ro")) as connection:
         connection.row_factory = sqlite3.Row
         if name is None:
-            row = connection.execute(
-                "SELECT target, name, commit_seq FROM backups WHERE target = ? AND verified_at IS NOT NULL "
-                "AND pruned_at IS NULL ORDER BY created_at DESC, name DESC LIMIT 1",
-                (targets[0],),
-            ).fetchone()
+            for target in targets if project_ledger else targets[:1]:
+                row = connection.execute(
+                    "SELECT target, name, commit_seq FROM backups WHERE target = ? AND verified_at IS NOT NULL "
+                    "AND pruned_at IS NULL ORDER BY created_at DESC, name DESC LIMIT 1",
+                    (target,),
+                ).fetchone()
+                if row is not None:
+                    break
         else:
             rows = connection.execute(
                 "SELECT target, name, commit_seq FROM backups WHERE name = ? AND verified_at IS NOT NULL "
@@ -52,12 +81,23 @@ def _recorded_backup(database, targets, name):
             if len(rows) > 1:
                 raise ValueError("backup name is ambiguous across targets")
             row = rows[0] if rows else None
-    if row is None:
-        raise ValueError("verified backup not found")
-    return dict(row)
+        if expected_store_id is not None:
+            check_store_identity(connection, expected_store_id)
+        if row is not None:
+            return dict(row)
+        if not project_ledger:
+            raise ValueError("verified backup not found")
+        # A synced database may predate the snapshot, but its known exclusions still apply.
+        excluded = {
+            tuple(record)
+            for record in connection.execute(
+                "SELECT target, name FROM backups WHERE verified_at IS NULL OR pruned_at IS NOT NULL"
+            )
+        }
+    return _discover_backup(targets, name, excluded=excluded)
 
 
-def _discover_backup(targets, name):
+def _discover_backup(targets, name, *, excluded=()):
     candidates = []
     errors = []
     for target in targets:
@@ -72,6 +112,8 @@ def _discover_backup(targets, name):
             errors.append(f"{target}: {exc}")
             continue
         for filename in names:
+            if (target, filename) in excluded:
+                continue
             match = _BACKUP_NAME.fullmatch(filename)
             if match is not None and (name is None or filename == name):
                 created, sequence = match.groups()
@@ -137,7 +179,7 @@ def _restore_manifests(destination, required, selected, targets):
         raise ValueError("verified manifest files unavailable: " + ", ".join(sorted(missing)))
 
 
-def restore_to(backup, destination, targets=None):
+def restore_to(backup, destination, targets=None, *, expected_store_id=None):
     """Restore one database and its manifests, including newer files on restore targets."""
     destination = Path(destination)
     destination.mkdir(mode=0o700)
@@ -147,7 +189,7 @@ def restore_to(backup, destination, targets=None):
         sequence = _validate_copy(database)
         if backup["commit_seq"] is not None and sequence != backup["commit_seq"]:
             raise ValueError("backup commit sequence differs from its record")
-        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        with closing(open_ledger_database(database, expected_store_id, mode="ro")) as connection:
             digests = {row[0] for row in connection.execute("SELECT digest FROM manifests")}
         _restore_manifests(destination, digests, backup["target"], targets)
         return {
@@ -161,7 +203,9 @@ def restore_to(backup, destination, targets=None):
         raise
 
 
-def restore_live(root, targets, name=None):
+def restore_live(
+    root, targets, name=None, *, expected_store_id=None, default_ledger=False, install_guard=None, in_project=False
+):
     """Install a persistent prepared backup, retaining it across interrupted installs."""
     import fcntl
     import json
@@ -171,7 +215,11 @@ def restore_live(root, targets, name=None):
     from rrun.store.maintenance import install_database
 
     root = Path(root)
+    if default_ledger and name is not None and Path(name).is_file():
+        _check_default_source(Path(name), targets)
     root.mkdir(parents=True, exist_ok=True)
+    if in_project:
+        ignore_ledger_directory(root)
     with FileLock(root / "restore.lock", fcntl.LOCK_EX):
         work = root / ".rrun-restore"
         metadata = work / "selection.json"
@@ -184,8 +232,13 @@ def restore_live(root, targets, name=None):
                 str(Path(selected["target"][4:]) / selected["name"]),
             ):
                 raise ValueError("a different restore is already prepared")
+            if default_ledger and selected["target"].startswith("dir:"):
+                source = Path(selected["target"][4:]).expanduser() / selected["name"]
+                _check_default_source(source, targets)
         else:
-            selected = select_backup(root, targets, name)
+            selected = select_backup(
+                root, targets, name, expected_store_id=expected_store_id, default_ledger=default_ledger
+            )
             work.mkdir(mode=0o700)
             atomic_json(metadata, selected)
             fsync_directory(root)
@@ -193,7 +246,11 @@ def restore_live(root, targets, name=None):
         if not install_marker_path(root).exists():
             if prepared.exists():
                 shutil.rmtree(prepared)
-            restore_to(selected, prepared, targets)
+            try:
+                restore_to(selected, prepared, targets, expected_store_id=expected_store_id)
+            except (OSError, ValueError, sqlite3.Error, LedgerError):
+                shutil.rmtree(work)
+                raise
         elif not (prepared / "store.sqlite3").is_file():
             raise ValueError("prepared restore source is missing")
 
@@ -206,12 +263,20 @@ def restore_live(root, targets, name=None):
                     _verified_manifest(data, digest)
                     write_manifest_file(root / "manifests", digest, data)
 
-        result = install_database(
-            root,
-            prepared / "store.sqlite3",
-            allow_unknown_store=True,
-            before_install=install_manifests,
-        )
+        try:
+            source = prepared / "store.sqlite3"
+            with install_guard(source) if install_guard is not None else nullcontext():
+                result = install_database(
+                    root,
+                    source,
+                    allow_unknown_store=True,
+                    expected_store_id=expected_store_id,
+                    before_install=install_manifests,
+                )
+        except (OSError, ValueError, sqlite3.Error, LedgerError):
+            if not install_marker_path(root).exists():
+                shutil.rmtree(work)
+            raise
         result.update(backup=selected["name"], target=selected["target"], store_dir=str(root))
         shutil.rmtree(work)
         fsync_directory(root)

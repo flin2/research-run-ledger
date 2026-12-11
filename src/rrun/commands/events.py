@@ -9,7 +9,7 @@ import time
 from typing import Any, Callable
 
 from rrun.codes import LedgerError, to_tool_error
-from rrun.commands.reads import _query
+from rrun.commands.reads import _query, read_query
 from rrun.common.output import ToolError, envelope, error_object, render_result, write_event, write_line
 
 
@@ -43,8 +43,9 @@ def follow(args: Any) -> int:
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous[sig] = signal.signal(sig, stop)
         deadline = None if args.timeout is None else time.monotonic() + args.timeout
+        query = read_query(args)
         while True:
-            result = _query(args, "events.since", {"cursor": cursor, "limit": args.limit})
+            result = query("events.since", {"cursor": cursor, "limit": args.limit})
             for item in result["items"]:
                 emitting = True
                 try:

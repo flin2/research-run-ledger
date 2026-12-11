@@ -294,7 +294,7 @@ def test_operation_list_advertises_all_frozen_operations():
         {"name": "run.not_needed", "kind": "write", "version": 1},
         {"name": "run.cancel", "kind": "write", "version": 1},
         {"name": "run.alter", "kind": "write", "version": 1},
-        {"name": "run.register", "kind": "write", "version": 1},
+        {"name": "run.register", "kind": "write", "version": 2},
         {"name": "run.staged", "kind": "write", "version": 1},
         {"name": "run.placed", "kind": "write", "version": 1},
         {"name": "run.rundir", "kind": "write", "version": 1},

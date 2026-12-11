@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 — 2026-12-11
+
+- Projects can bind to a managed ledger on the store home machine or keep a ledger in the project tree. Projects can also share a ledger. Earlier runs stay in the default ledger. In a bound project, saved-state reads can find runs in both ledgers. Commands that act on a run select one ledger.
+- A ledger in a synced project requires one active workstation at a time and a [quiet handover](docs/ledgers.md#hand-over-a-synced-ledger). Let sync finish at both ends and check for SQLite sidecars before opening the received ledger. Local checks can flag a missing acknowledged write, an unexpected database file or SQLite damage. Sync can silently lose writes, and `rrun` cannot merge copies that diverged.
+- Upgrade every workstation and the store home machine together, including the installations used by scripts. New run names have 12 random hexadecimal characters and require the updated client and home store. This release still reads the six-character names and the legacy `rrun-project.toml`. New project files are written to `.rrun/project.toml`.
+
 ## 0.1.2 — 2026-12-11
 
 - Waiting through `rrun mcp`: a `wait` that fails with an error, such as an unknown site, now ends its waiter record with that error, so a repeated `wait` reports the error instead of a deadline. A stale waiter inside the MCP server is ended instead of killed, and `rrun watch stop` ends such a waiter without signalling the server; before, either could terminate the MCP server.

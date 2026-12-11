@@ -52,7 +52,7 @@ def _ended(record):
     return token is not None and observed is not None and observed != token
 
 
-def plan(root, journal_days, watch_log_days, replay_open=False, now=None, *, backed_up_through=0):
+def plan(root, journal_days, watch_log_days, replay_open=False, now=None, *, backed_up_through=0, watch_root=None):
     """List old, backed-up journal entries and ended watch logs."""
     root = Path(root)
     now = now or datetime.now(timezone.utc)
@@ -87,7 +87,7 @@ def plan(root, journal_days, watch_log_days, replay_open=False, now=None, *, bac
                 result["journal"].append(
                     {"name": path.name, "acknowledged_at": entry["acknowledged_at"], "reason": "journal_days"}
                 )
-    watches = root / "watches"
+    watches = root / "watches" if watch_root is None else Path(watch_root)
     if watch_log_days is not None and watches.is_dir():
         cutoff = (now - timedelta(days=watch_log_days)).timestamp()
         for path in sorted(watches.iterdir()):
@@ -102,22 +102,32 @@ def plan(root, journal_days, watch_log_days, replay_open=False, now=None, *, bac
     return result
 
 
-def apply(root, journal_days, watch_log_days, replay_open=False, now=None, *, backed_up_through=0):
+def apply(root, journal_days, watch_log_days, replay_open=False, now=None, *, backed_up_through=0, watch_root=None):
     """Lock the spool and watches, recheck, then remove eligible local files."""
     root = Path(root)
+    watches = root / "watches" if watch_root is None else Path(watch_root)
+    lock_directories = (root / "spool", watches) if watch_log_days is not None else (root / "spool",)
     descriptors = []
     try:
-        for directory in (root / "spool", root / "watches"):
+        for directory in lock_directories:
             if directory.is_dir():
                 fd = os.open(directory / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 descriptors.append(fd)
-        result = plan(root, journal_days, watch_log_days, replay_open, now, backed_up_through=backed_up_through)
-        for category, directory in (("journal", "journal"), ("watch_logs", "watches")):
+        result = plan(
+            root,
+            journal_days,
+            watch_log_days,
+            replay_open,
+            now,
+            backed_up_through=backed_up_through,
+            watch_root=watches,
+        )
+        for category, directory in (("journal", root / "journal"), ("watch_logs", watches)):
             for item in result[category]:
-                (root / directory / item["name"]).unlink()
+                (directory / item["name"]).unlink()
             if result[category]:
-                fsync_directory(root / directory)
+                fsync_directory(directory)
         return result
     finally:
         for fd in reversed(descriptors):

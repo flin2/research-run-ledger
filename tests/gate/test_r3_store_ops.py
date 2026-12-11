@@ -23,7 +23,7 @@ from gate.test_r2_loop import call, fetch, shape, site
 from rrun.client import Client, InProcessTransport, Unreachable, replay
 from rrun.client import client as client_module
 from rrun.store import Store
-from submit.test_integration import prepared  # noqa: F401
+from submit.test_integration import git, prepared  # noqa: F401
 from support.sites import write_config
 
 
@@ -49,7 +49,8 @@ def run_tables(path):
         return result
 
 
-def test_r2_runs_backup_and_restore(prepared, capsys, monkeypatch, tool_env):  # noqa: F811
+@pytest.mark.parametrize("managed", [False, True], ids=["default", "managed"])
+def test_r2_runs_backup_and_restore(prepared, capsys, monkeypatch, tool_env, managed):  # noqa: F811
     repo, _scheduler, base = prepared
     monkeypatch.setenv("RRUN_STANDIN_NODE", socket.gethostname())
     (base / "backups").mkdir()
@@ -57,10 +58,17 @@ def test_r2_runs_backup_and_restore(prepared, capsys, monkeypatch, tool_env):  #
         tool_env,
         aliases={"test": "local"},
         values={
-            "store": {"home": "local", "path": str(base / "store")},
+            "store": {"home": "local", "path": str(base / "store"), "ledgers": str(base / "ledgers")},
             "backup": {"targets": ["dir:" + str(base / "backups")]},
         },
     )
+    root = base / "store"
+    if managed:
+        ledger = call(capsys, 0, "ledger", "init")["result"]["ledger"]
+        root = base / "ledgers" / f"{ledger['name']}-{ledger['id']}"
+        (repo / "rrun-project.toml").unlink()
+        git(repo, "add", "rrun-project.toml", ".rrun/project.toml")
+        git(repo, "commit", "-qm", "bind project ledger")
     shape(repo)
     runs = []
     for driver in ("slurm", "torque"):
@@ -71,26 +79,37 @@ def test_r2_runs_backup_and_restore(prepared, capsys, monkeypatch, tool_env):  #
         assert (Path(fetched["destination"]) / "output" / "result").read_text() == "joined"
         runs.append(run)
     assert len(set(runs)) == 2
-    original = run_tables(base / "store/store.sqlite3")
+    original = run_tables(root / "store.sqlite3")
     assert {row[0] for row in original["runs"]} == set(runs)
     assert call(capsys, 0, "store", "stats")["result"]["database_bytes"] > 0
     call(capsys, 0, "backup", "create")
     listing = call(capsys, 0, "backup", "list")["result"]["targets"][0]["backups"]
     assert listing and listing[0]["size"] > 0
-    before = (base / "store/store.sqlite3").read_bytes()
+    before = (root / "store.sqlite3").read_bytes()
     call(capsys, 0, "restore", "--to", str(base / "restored"))
-    assert (base / "store/store.sqlite3").read_bytes() == before
+    assert (root / "store.sqlite3").read_bytes() == before
     assert run_tables(base / "restored/store.sqlite3") == original
     call(capsys, 0, "restore")
-    assert run_tables(base / "store/store.sqlite3") == original
+    assert run_tables(root / "store.sqlite3") == original
 
 
-def test_two_clients_replay_and_spool(tmp_path, monkeypatch, capsys, tool_env):
+@pytest.mark.parametrize("managed", [False, True], ids=["default", "managed"])
+def test_two_clients_replay_and_spool(tmp_path, monkeypatch, capsys, tool_env, managed):
     root = tmp_path / "store"
     (tmp_path / "backups").mkdir()
     write_config(
-        tool_env, values={"store": {"path": str(root)}, "backup": {"targets": ["dir:" + str(tmp_path / "backups")]}}
+        tool_env,
+        values={
+            "store": {"path": str(root), "ledgers": str(tmp_path / "ledgers")},
+            "backup": {"targets": ["dir:" + str(tmp_path / "backups")]},
+        },
     )
+    selection = []
+    if managed:
+        ledger = call(capsys, 0, "ledger", "create", "alpha")["result"]["ledger"]
+        name = f"{ledger['name']}-{ledger['id']}"
+        root = tmp_path / "ledgers" / name
+        selection = ["--ledger", name]
     monkeypatch.setattr(client_module, "host_identity", lambda: "host-a")
     a = Client(tmp_path / "state-a", InProcessTransport(root), ACTOR_A)
     monkeypatch.setattr(client_module, "host_identity", lambda: "host-b")
@@ -99,7 +118,7 @@ def test_two_clients_replay_and_spool(tmp_path, monkeypatch, capsys, tool_env):
     with Store(root) as store:
         assert a.write("project.register", {"project_id": "a" * 32, "key": "alpha"})["ok"]
         _insert_run(store, run)
-    call(capsys, 0, "backup", "create")
+    call(capsys, 0, *selection, "backup", "create")
     assert b.write("run.takeover", {"run_id": run, "reason": "first"})["ok"]
     assert a.write("run.takeover", {"run_id": run, "reason": "second"})["ok"]
     with Store(root) as store:
@@ -119,7 +138,7 @@ def test_two_clients_replay_and_spool(tmp_path, monkeypatch, capsys, tool_env):
     with closing(sqlite3.connect(tmp_path / "expected.sqlite3")) as source:
         _backup(source, expected_root / "store.sqlite3")
     assert InProcessTransport(expected_root).send(request)["ok"]
-    call(capsys, 0, "restore")
+    call(capsys, 0, *selection, "restore")
     assert replay(a)["held"]
     replay(b)
     replay(a)

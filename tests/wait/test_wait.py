@@ -183,6 +183,43 @@ def test_detach_to_verdict(tmp_path, scheduler, local_site):
         call("watch", "stop", watch_id)
 
 
+def test_legacy_watch_uses_its_recorded_default_store(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from support.sites import write_config
+
+    original = tmp_path / "original"
+    replacement = tmp_path / "replacement"
+    write_config(os.environ, values={"store": {"path": str(replacement)}})
+    watch_id = "a" * 32
+    record = {
+        "schema": 1,
+        "id": watch_id,
+        "pid": os.getpid(),
+        "process_token": wait._proc_token(os.getpid()),
+        "request": {"store": {"home": "local", "path": str(original)}, "items": ["cluster1:37"]},
+        "verdict": None,
+        "heartbeat_time": wait._now(),
+        "poll": 1,
+    }
+    with wait._locked() as root:
+        wait.atomic_json(wait._path(root, watch_id), record)
+    assert wait.watch_show(SimpleNamespace(id=watch_id))["ledger"] == "default"
+    assert [item["ledger"] for item in wait.watch_ls(None)["items"]] == ["default"]
+
+    def owner(record, args, config, client):
+        assert client.ledger.name == "default"
+        assert client.transport.store_path == original
+        assert client.state_dir == root.parent
+        return {"id": record["id"], "verdict": "done"}
+
+    monkeypatch.setattr(wait, "_owner", owner)
+    assert wait.wait(SimpleNamespace(_watch=watch_id, actor=None))["verdict"] == "done"
+    record["verdict"] = "done"
+    wait.atomic_json(wait._path(root, watch_id), record)
+    assert wait.watch_stop(SimpleNamespace(id=watch_id)) == {**record, "alive": False}
+
+
 def test_starting_waiter_with_short_poll_is_not_stale(monkeypatch):
     # A detached waiter that needs longer than three short polls to start must not be judged stale and killed.
     record = {"verdict": None, "pid": os.getpid(), "process_token": wait._proc_token(os.getpid()), "poll": 0.1}

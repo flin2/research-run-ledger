@@ -35,7 +35,7 @@ set -eu
 printf 'Hello from the run\n' > "$DIR_RUN/output/hello.txt"
 SH
 chmod +x run.sh
-git add rrun-project.toml run.toml run.sh
+git add .rrun/project.toml run.toml run.sh
 git commit -m "Add example run"
 ```
 
@@ -60,3 +60,18 @@ rrun clean ./hello --plan
 rrun clean ./hello
 rrun show ./hello
 ```
+
+## Give the project its own ledger
+
+The steps above used the default ledger. To keep future runs in a managed ledger on the same workstation, bind the project and commit the changed project file. The `hello` run stays in the default ledger. From the bound project, `ls` can find it and you can select its ledger explicitly.
+
+```bash
+rrun ledger init
+git add .rrun/project.toml
+git commit -m "Bind example project to its own ledger"
+rrun config show
+rrun ls --project example-project --all
+rrun --ledger default show example-project/hello
+```
+
+Update every checkout and workstation before submitting again. For a shared SSH home or a ledger that travels with a synced project tree, follow the [project ledger guide](ledgers.md).

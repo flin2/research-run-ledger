@@ -8,6 +8,8 @@ import os
 import pwd
 import sqlite3
 import sys
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +20,7 @@ from rrun.cli import main
 from rrun.client.client import Client
 from rrun.client.transport import InProcessTransport
 from rrun.commands.admin import build_client
+from rrun.codes import LedgerError
 from rrun.endpoint.manifest import encode_manifest
 from rrun.store import Store
 from rrun.store.maintenance import install_database
@@ -90,7 +93,7 @@ def test_project_init_recovers_from_a_key_collision(setup):
 def test_project_init_reuses_the_registered_project_file(setup):
     _, repo, _ = setup
     first = invoke(setup, "project", "init", "--key", "alpha", "--site", "cluster1")["result"]
-    file = repo / "rrun-project.toml"
+    file = repo / ".rrun/project.toml"
     file.write_text("# Project defaults\n" + file.read_text())
     before = file.read_bytes(), file.stat().st_mtime_ns
 
@@ -142,7 +145,7 @@ def test_sites_config_defaults_and_errors(setup):
     assert any(item["key"] == "broken" and item["error"] for item in listing)
     assert invoke(setup, "site", "show", "cluster1")["result"]["tables"]["storage"]["root"] == "/scratch/alice"
     invoke(setup, "project", "init", "--key", "alpha")
-    file = repo / "rrun-project.toml"
+    file = repo / ".rrun/project.toml"
     file.write_text(file.read_text().replace('retrieval_root = "runs"\n', ""))
 
     def setting():
@@ -179,6 +182,555 @@ def test_store_path_expands_only_the_leading_home(setup, prefix):
     assert (Path(env["HOME"]) / "ledger" / "$HOME" / "store.sqlite3").is_file()
 
 
+def test_legacy_project_is_unbound_and_migrates_with_its_identity(setup):
+    env, repo, _ = setup
+    legacy = repo / "rrun-project.toml"
+    original = 'schema = 1\n[project]\nkey = "alpha"\nid = "' + "a" * 32 + '"\n[defaults]\nsite = "test"\n'
+    legacy.write_text(original)
+    assert invoke(setup, "config", "show")["result"]["ledger"]["name"] == "default"
+    result = run_launched("rrun", ["project", "init", "--json"], env=env, cwd=repo)
+    assert result.returncode == 0
+    assert legacy.name in result.stderr and "Remove" in result.stderr
+    current = repo / ".rrun/project.toml"
+    assert current.read_text().startswith("schema = 2\n")
+    assert legacy.read_text() == original
+    assert invoke(setup, "ls", code=2)["error"]["code"] == "project_file_invalid"
+    assert invoke(setup, "project", "init", code=2)["error"]["code"] == "project_file_invalid"
+    legacy.unlink()
+    info = invoke(setup, "project", "show")["result"]
+    assert info["project"]["id"] == "a" * 32 and info["project"]["site"] == "test"
+
+
+def _bind_project(repo, name, store_id):
+    path = repo / ".rrun/project.toml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(
+        f'schema = 2\n[project]\nkey = "alpha"\nid = "{"a" * 32}"\n[ledger]\nname = "{name}"\nid = "{store_id}"\n'
+    )
+
+
+def _managed_store_path(setup, name, failure=None):
+    env, repo, default = setup
+    managed = repo.parent / "ledgers"
+    write_config(env, values={"store": {"path": str(default), "ledgers": str(managed)}})
+    actual = managed / "staging"
+    store_id = "a" * 32
+    if failure != "missing":
+        with Store(actual) as store:
+            if failure is None:
+                store_id = store.store_id
+        actual.rename(managed / f"{name}-{store_id}")
+    _bind_project(repo, name, store_id)
+    return managed / f"{name}-{store_id}", store_id
+
+
+def test_managed_selection_by_project_flag_and_explicit_id(setup):
+    env, repo, default = setup
+    managed, store_id = _managed_store_path(setup, "winter-runs")
+    assert invoke(setup, "project", "init")["result"]["registration"]["created"]
+    assert not default.exists()
+    assert invoke(setup, "store", "stats")["result"]["tables"]["projects"] == 1
+    for arguments in ((), ("--ledger", "winter-runs"), ("--ledger", managed.name)):
+        selected = invoke(setup, *arguments, "config", "show")["result"]
+        assert selected["ledger"] == {
+            "name": "winter-runs",
+            "id": store_id,
+            "home": "local",
+            "path": str(managed),
+            "source": "flag" if arguments else "project",
+        }
+        assert Path(selected["state_dir"]).parts[-2:] == ("ledgers", managed.name)
+    outside = (env, repo.parent, default)
+    assert invoke(outside, "--ledger", "winter-runs", "store", "stats")["result"]["tables"]["projects"] == 1
+    (managed.parent / ("winter-runs-" + "b" * 32)).mkdir()
+    assert "ambiguous" in invoke(outside, "--ledger", "winter-runs", "ls", code=2)["error"]["message"]
+    assert invoke(outside, "--ledger", managed.name, "store", "stats")["result"]["tables"]["projects"] == 1
+    assert invoke(setup, "--ledger", "default", "store", "stats")["result"]["tables"]["projects"] == 0
+
+
+@pytest.mark.parametrize("interruption", ["unreachable", "client.spooled", "client.acknowledged"])
+def test_managed_client_spool_recovers_only_in_its_ledger(setup, interruption, monkeypatch, capsys):
+    env, repo, default = setup
+    managed, _ = _managed_store_path(setup, "weekly")
+    second_repo = repo.parent / "second"
+    second_repo.mkdir()
+    _, other_id = _managed_store_path((env, second_repo, default), "monthly")
+    if interruption == "unreachable":
+
+        def unreachable(path, *args, **kwargs):
+            assert path == managed
+            raise OSError("simulated unavailable storage")
+
+        with monkeypatch.context() as patch:
+            patch.chdir(repo)
+            for name in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "PATH"):
+                patch.setenv(name, env[name])
+            patch.setattr("rrun.store.serve.dispatch_store_request", unreachable)
+            assert main(["project", "init", "--json"]) == 6
+        assert json.loads(capsys.readouterr().out)["error"]["code"] == "write_spooled"
+    else:
+        stopped = run_launched(
+            "rrun",
+            ["project", "init", "--json"],
+            env={**env, "RRUN_TEST": "checkpoint=" + interruption},
+            cwd=repo,
+        )
+        assert stopped.returncode == 86, (stopped.stdout, stopped.stderr)
+    state = Path(env["XDG_STATE_HOME"]) / "rrun"
+    ledger_state = state / "ledgers" / managed.name
+    (pending,) = (ledger_state / "spool").glob("*.json")
+    request_id = json.loads(pending.read_text())["request_id"]
+    for selector in ("default", "monthly-" + other_id):
+        assert invoke(setup, "--ledger", selector, "store", "stats")["result"]["tables"]["projects"] == 0
+        assert invoke(setup, "--ledger", selector, "repair", "spool")["result"]["items"] == []
+        assert pending.exists()
+    (held,) = invoke(setup, "repair", "spool")["result"]["items"]
+    assert held["request_id"] == request_id
+    assert invoke(setup, "store", "stats")["result"]["tables"]["projects"] == 1
+    assert not pending.exists()
+    (journal,) = (ledger_state / "journal").glob("*.json")
+    assert json.loads(journal.read_text())["request"]["request_id"] == request_id
+    with Store(managed) as store:
+        assert store.connection.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+        assert store.connection.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
+
+
+def test_managed_replay_offers_only_its_journal(setup):
+    env, repo, default = setup
+    managed, _ = _managed_store_path(setup, "weekly")
+    snapshot = repo.parent / "snapshot.sqlite3"
+    with Store(managed) as store, sqlite3.connect(snapshot) as backup:
+        store.connection.backup(backup)
+    invoke(setup, "project", "init")
+    outside = repo.parent / "outside"
+    outside.mkdir()
+    invoke((env, outside, default), "project", "init", "--key", "separate")
+    state = Path(env["XDG_STATE_HOME"]) / "rrun"
+    (journal,) = (state / "ledgers" / managed.name / "journal").glob("*.json")
+    (default_journal,) = (state / "journal").glob("*.json")
+    entry = json.loads(journal.read_text())["request"]["request_id"]
+    default_entry = json.loads(default_journal.read_text())["request"]["request_id"]
+    assert entry != default_entry
+    with Store(managed) as store:
+        install_database(store, snapshot)
+    report = invoke(setup, "repair", "replay")["result"]
+    assert [item["request_id"] for item in report["applied"]] == [entry]
+    assert not report["already_present"] and not report["held"] and not report["refused"]
+
+
+def test_managed_manifest_release_leaves_the_default_copy(setup, monkeypatch):
+    from rrun.endpoint.manifest import manifest_digest
+    from rrun.store.backup import create_dir_backup
+
+    env, repo, default = setup
+    managed, _ = _managed_store_path(setup, "weekly")
+    target = "dir:" + str(repo.parent / "backups")
+    write_config(
+        env,
+        values={
+            "store": {"path": str(default), "ledgers": str(managed.parent)},
+            "backup": {"targets": [target], "off_disk": [target]},
+        },
+    )
+    for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(key, env[key])
+    monkeypatch.setattr("rrun.client.client.host_identity", lambda: "client-host")
+    monkeypatch.setattr("rrun.store.offdisk.host_identity", lambda: "store-host")
+    monkeypatch.setattr("rrun.store.offdisk._directory_on_other_device", lambda *_: True)
+    managed_client = build_client(SimpleNamespace(actor=None, ledger=managed.name))
+    default_client = build_client(SimpleNamespace(actor=None, ledger="default"))
+    digest = manifest_digest([])
+    copies = []
+    for client in (managed_client, default_client):
+        assert client.upload_manifest(encode_manifest([]))["ok"]
+        path = client.state_dir / "manifests" / digest[:2] / (digest + ".jsonl.gz")
+        assert path.exists()
+        copies.append(path)
+    assert managed_client.client_id != default_client.client_id
+    backup = managed_client.ledger.backup["targets"][0]
+    Path(backup.removeprefix("dir:")).mkdir(parents=True)
+    create_dir_backup(managed, backup)
+    managed_client.flush()
+    assert not copies[0].exists() and copies[1].exists()
+
+
+def test_managed_retention_prunes_its_journal_and_host_watch_logs(setup):
+    from rrun.store.backup import create_dir_backup
+
+    env, repo, default = setup
+    managed, _ = _managed_store_path(setup, "weekly")
+    target = repo.parent / "backups"
+    target.mkdir()
+    write_config(
+        env,
+        values={
+            "store": {"path": str(default), "ledgers": str(managed.parent)},
+            "retention": {"journal_days": 1, "watch_log_days": 1},
+        },
+    )
+    invoke(setup, "project", "init")
+    outside = repo.parent / "outside"
+    outside.mkdir()
+    invoke((env, outside, default), "project", "init", "--key", "separate")
+    create_dir_backup(managed, "dir:" + str(target))
+    state = Path(env["XDG_STATE_HOME"]) / "rrun"
+    (journal,) = (state / "ledgers" / managed.name / "journal").glob("*.json")
+    (default_journal,) = (state / "journal").glob("*.json")
+    for path in (journal, default_journal):
+        entry = json.loads(path.read_text())
+        entry["acknowledged_at"] = "2020-01-01T00:00:00.000000Z"
+        path.write_text(json.dumps(entry))
+    watches = state / "watches"
+    watches.mkdir()
+    log = watches / ("a" * 32 + ".log")
+    log.write_text("finished")
+    os.utime(log, (1, 1))
+    log.with_suffix(".json").write_text(json.dumps({"verdict": "done", "pid": 99999999}))
+    applied = invoke(setup, "retention", "apply")["result"]
+    assert applied["journal"]["count"] == applied["watch_logs"]["count"] == 1
+    assert default_journal.exists() and not journal.exists() and not log.exists()
+
+
+def test_managed_name_can_look_like_a_full_selector(setup):
+    env, repo, default = setup
+    shorter, first_id = _managed_store_path(setup, "weekly")
+    longer, second_id = _managed_store_path(setup, shorter.name)
+    outside = (env, repo.parent, default)
+    selected = invoke(setup, "--ledger", shorter.name, "config", "show")["result"]["ledger"]
+    assert selected["id"] == second_id
+    error = invoke(outside, "--ledger", shorter.name, "config", "show", code=2)["error"]["message"]
+    assert "ambiguous" in error and "--ledger weekly," in error and f"--ledger {longer.name}" in error
+    assert invoke(outside, "--ledger", "weekly", "config", "show")["result"]["ledger"]["id"] == first_id
+    assert invoke(outside, "--ledger", longer.name, "config", "show")["result"]["ledger"]["id"] == second_id
+    shorter.rename(repo.parent / "retired")
+    assert invoke(outside, "--ledger", shorter.name, "config", "show")["result"]["ledger"]["id"] == second_id
+
+
+@pytest.mark.parametrize(
+    "stop,join,registered",
+    [("ledger.created", False, False), ("ledger.registered", False, True), ("ledger.registered", True, True)],
+)
+def test_ledger_init_checkpoints_keep_routing_and_retry_once(setup, stop, join, registered):
+    env, repo, default = setup
+    managed = repo.parent / "managed"
+    write_config(env, values={"store": {"path": str(default), "ledgers": str(managed)}})
+    project = invoke(setup, "project", "init", "--key", "alpha", "--site", "cluster1")["result"]["project"]
+    file = repo / ".rrun/project.toml"
+    before = (file.read_bytes(), file.stat().st_mtime_ns)
+    memory = Path(env["XDG_STATE_HOME"]) / "rrun" / "bound" / project["id"]
+    arguments = ["ledger", "init"]
+    if join:
+        invoke(setup, "ledger", "create", "weekly")
+        arguments += ["--join", "weekly"]
+    else:
+        arguments += ["--name", "weekly"]
+    stopped = run_launched("rrun", [*arguments, "--json"], env={**env, "RRUN_TEST": f"checkpoint={stop}"}, cwd=repo)
+    assert stopped.returncode == 86, stopped.stdout + stopped.stderr
+    assert (file.read_bytes(), file.stat().st_mtime_ns) == before
+    assert not memory.exists()
+    route = invoke(setup, "config", "show")["result"]["ledger"]
+    assert route["name"] == "default"
+    (saved,) = invoke(setup, "ledger", "ls")["result"]["items"]
+    assert saved["name"] == "weekly" and saved["run_count"] == 0 and saved["last_backup"] is None
+    database = managed / f"weekly-{saved['id']}" / "store.sqlite3"
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM projects").fetchone() == (int(registered),)
+    if not join:
+        assert "already taken" in invoke(setup, *arguments, code=2)["error"]["message"]
+        assert (file.read_bytes(), file.stat().st_mtime_ns) == before
+        wrong = invoke(setup, "ledger", "init", "--name", "other", "--store-id", saved["id"], code=3)
+        assert wrong["error"]["code"] == "ledger_missing"
+        arguments = ["ledger", "init", "--store-id", saved["id"]]
+    completed = invoke(setup, *arguments)["result"]
+    assert completed["registration"]["created"] is (not registered)
+    assert completed["earlier_default_runs"] == 0
+    assert tomllib.loads(memory.read_text()) == completed["ledger"]
+    assert tomllib.loads(file.read_text())["ledger"] == completed["ledger"]
+    assert invoke(setup, "config", "show")["result"]["ledger"]["id"] == saved["id"]
+    assert invoke(setup, *arguments)["result"]["registration"]["created"] is False
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT project_id, key FROM projects").fetchall() == [(project["id"], "alpha")]
+        assert connection.execute("SELECT kind FROM events").fetchall() == [("project.registered",)]
+    with sqlite3.connect(default / "store.sqlite3") as connection:
+        assert connection.execute("SELECT COUNT(*) FROM projects").fetchone() == (1,)
+        assert connection.execute("SELECT kind FROM events").fetchall() == [("project.registered",)]
+
+
+def test_ledger_recovery_checks_foreign_registration_left_in_spool(setup):
+    env, repo, default = setup
+    managed = repo.parent / "managed"
+    write_config(env, values={"store": {"path": str(default), "ledgers": str(managed)}})
+    invoke(setup, "project", "init", "--key", "alpha")
+    file = repo / ".rrun/project.toml"
+    before = file.read_bytes()
+    stopped = run_launched("rrun", ["ledger", "init"], env={**env, "RRUN_TEST": "checkpoint=ledger.created"}, cwd=repo)
+    assert stopped.returncode == 86
+    (saved,) = invoke(setup, "ledger", "ls")["result"]["items"]
+    beta = repo.parent / "beta"
+    beta.mkdir()
+    project = invoke((env, beta, default), "project", "init", "--key", "beta")["result"]["project"]
+    stopped = run_launched(
+        "rrun", ["ledger", "init", "--join", "alpha"], env={**env, "RRUN_TEST": "checkpoint=client.spooled"}, cwd=beta
+    )
+    assert stopped.returncode == 86
+    database = managed / f"alpha-{saved['id']}" / "store.sqlite3"
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM projects").fetchone() == (0,)
+
+    refusal = invoke(setup, "ledger", "init", "--store-id", saved["id"], code=2)
+    assert "already holds another project" in refusal["error"]["message"]
+    assert file.read_bytes() == before
+    assert "ledger" not in tomllib.loads((beta / ".rrun/project.toml").read_text())
+    assert not (Path(env["XDG_STATE_HOME"]) / "rrun" / "bound").exists()
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT project_id FROM projects").fetchall() == [(project["id"],)]
+    joined = invoke((env, beta, default), "ledger", "init", "--join", "alpha")["result"]
+    assert joined["registration"]["created"] is False
+
+
+def test_ledger_create_serializes_competing_creations_and_lists_binding_first(setup):
+    env, repo, default = setup
+    managed = repo.parent / "managed"
+    write_config(env, values={"store": {"path": str(default), "ledgers": str(managed)}})
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        calls = [
+            workers.submit(run_launched, "rrun", ["ledger", "create", "weekly", "--json"], env, repo) for _ in range(3)
+        ]
+    values = [call.result() for call in calls]
+    assert sorted(value.returncode for value in values) == [0, 2, 2]
+    (first,) = invoke(setup, "ledger", "ls")["result"]["items"]
+    assert first["name"] == "weekly" and first["run_count"] == 0
+    assert [path.name for path in managed.iterdir() if path.is_dir()] == [f"weekly-{first['id']}"]
+    assert not default.exists()
+    invoke(setup, "ledger", "create", "daily")
+    invoke(setup, "project", "init", "--key", "alpha")
+    invoke(setup, "ledger", "init", "--join", "weekly")
+    found = invoke(setup, "ledger", "ls")["result"]["items"]
+    assert [item["name"] for item in found] == ["weekly", "daily"]
+    outside = (env, repo.parent, default)
+    found = invoke(outside, "ledger", "ls")["result"]["items"]
+    assert [item["name"] for item in found] == ["daily", "weekly"]
+    # The command acts on its argument even inside a bound checkout.
+    assert invoke(setup, "ledger", "create", "monthly")["result"]["ledger"]["name"] == "monthly"
+
+
+def test_refused_join_preserves_project_file_and_default_routing(setup):
+    env, repo, default = setup
+    managed = repo.parent / "managed"
+    write_config(env, values={"store": {"path": str(default), "ledgers": str(managed)}})
+    project = invoke(setup, "project", "init", "--key", "alpha")["result"]["project"]
+    file = repo / ".rrun/project.toml"
+    file.write_text("# Keep this project file\n" + file.read_text())
+    before = (file.read_bytes(), file.stat().st_mtime_ns)
+    created = invoke(setup, "ledger", "create", "shared")["result"]["ledger"]
+    path = managed / f"shared-{created['id']}"
+    client = Client(repo.parent / "seed", InProcessTransport(path), {"kind": "script"})
+    assert client.write("project.register", {"project_id": "b" * 32, "key": "alpha"})["ok"]
+    result = invoke(setup, "ledger", "init", "--join", "shared", code=3)
+    assert result["error"]["code"] == "project_key_taken"
+    assert "rrun ledger init --join" in result["error"]["fix"]
+    assert (file.read_bytes(), file.stat().st_mtime_ns) == before
+    assert invoke(setup, "config", "show")["result"]["ledger"]["name"] == "default"
+    assert invoke(setup, "project", "show")["result"]["registration"]["project_id"] == project["id"]
+    assert not (Path(env["XDG_STATE_HOME"]) / "rrun" / "bound").exists()
+    result = invoke(setup, "ledger", "init", "--name", "shared", "--store-id", created["id"], code=2)
+    assert "already holds another project" in result["error"]["message"]
+    invoke(setup, "ledger", "create", "available")
+    joined = invoke(setup, "ledger", "init", "--join", "available")["result"]
+    assert joined["registration"]["project_id"] == project["id"]
+
+
+def test_ledger_init_migrates_legacy_project_and_preserves_defaults(setup):
+    env, repo, default = setup
+    legacy = repo / "rrun-project.toml"
+    contents = (
+        f'schema=1\n[project]\nkey="alpha"\nid="{"a" * 32}"\n'
+        '[defaults]\nsite="cluster1"\nretrieval_root="custom"\nexpect=["output/*"]\n'
+    )
+    legacy.write_text(contents)
+    result = invoke(setup, "ledger", "init")["result"]
+    assert result["ledger"]["name"] == "alpha"
+    assert result["instructions"][0].startswith("Remove rrun-project.toml")
+    assert legacy.read_text() == contents
+    assert not default.exists()
+    current = tomllib.loads((repo / ".rrun/project.toml").read_text())
+    before = tomllib.loads(contents)
+    assert current == {**before, "schema": 2, "ledger": result["ledger"]}
+    assert invoke(setup, "config", "show", code=2)["error"]["code"] == "project_file_invalid"
+    legacy.unlink()
+    assert invoke(setup, "project", "show")["result"]["registration"]["project_id"] == "a" * 32
+
+
+def test_project_init_rejects_a_different_ledger_before_changing_the_checkout(setup):
+    env, repo, default = setup
+    managed, _ = _managed_store_path(setup, "weekly")
+    fresh = repo.parent / "fresh"
+    fresh.mkdir()
+    unbound = (env, fresh, default)
+    project_file = fresh / ".rrun/project.toml"
+    assert invoke(unbound, "--ledger", "weekly", "project", "init", code=2)["error"]["code"] == "usage"
+    assert not project_file.exists() and not default.exists()
+    first = invoke(unbound, "project", "init", "--key", "original")["result"]
+    before = project_file.read_bytes()
+    assert (
+        invoke(unbound, "--ledger", "weekly", "project", "init", "--key", "other", code=2)["error"]["code"] == "usage"
+    )
+    assert project_file.read_bytes() == before
+    assert invoke(unbound, "project", "show")["result"]["registration"]["key"] == first["project"]["key"]
+    assert invoke(setup, "--ledger", "default", "project", "init", code=2)["error"]["code"] == "usage"
+    assert invoke(setup, "--ledger", managed.name, "store", "stats")["result"]["tables"]["projects"] == 0
+
+
+def test_follow_pins_a_named_ledger_after_replacement(setup, monkeypatch, capsys):
+    from rrun.commands import events
+
+    env, repo, _ = setup
+    original, _ = _managed_store_path(setup, "weekly")
+    for name in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(name, env[name])
+    monkeypatch.chdir(repo.parent)
+
+    def replace_store(delay):
+        assert original.exists(), "follow switched to the replacement"
+        original.rename(repo.parent / "retired")
+        _managed_store_path(setup, "weekly")
+
+    monkeypatch.setattr(events.time, "sleep", replace_store)
+    assert main(["--ledger", "weekly", "events", "--follow"]) == 3
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "ledger_missing"
+
+
+def test_pinned_open_store_detects_a_moved_directory_before_writing(setup):
+    _, repo, _ = setup
+    path, store_id = _managed_store_path(setup, "weekly")
+    client = Client(repo.parent / "client", None, {"kind": "script"})
+    with Store(path, expected_store_id=store_id) as store:
+        path.rename(repo.parent / "moved")
+        for op in ("runs.list", "project.register"):
+            with pytest.raises(LedgerError) as error:
+                store.serve(client._request(op, {}))
+            assert error.value.code == "ledger_missing"
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("failure", ["missing", "mismatch"])
+def test_managed_store_refuses_missing_or_wrong_id(setup, failure):
+    env, _, default = setup
+    path, store_id = _managed_store_path(setup, "winter-runs", failure=failure)
+    source = path / "store.sqlite3"
+    for command in (("ls",), ("project", "init"), ("repair", "replay"), ("backup", "list"), ("retention", "apply")):
+        result = invoke(setup, *command, code=3)
+        assert result["error"]["code"] == "ledger_" + failure
+    assert not default.exists()
+    assert not (Path(env["XDG_STATE_HOME"]) / "rrun" / "bound").exists()
+    if failure == "missing":
+        assert not path.exists()
+    else:
+        with sqlite3.connect(source) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 0
+
+    # Bypass command preflight to exercise new connections opened by the transport itself.
+    transport = InProcessTransport(path, expected_store_id=store_id)
+    client = Client(path.parent.parent / "protocol-client", transport, {"kind": "script"})
+    for operation, values in (
+        ("runs.list", {}),
+        ("project.register", {"project_id": "b" * 32, "key": "beta"}),
+        ("replay.status", {}),
+    ):
+        request = client._request(operation, values)
+        assert transport.send(request)["error"]["code"] == "ledger_" + failure
+    request = client._request("project.register", {"project_id": "b" * 32, "key": "beta"})
+    request["replay"] = {"commit_seq": 2}
+    assert transport.send(request)["error"]["code"] == "ledger_" + failure
+
+
+def test_pinned_open_cannot_initialize_an_empty_replacement(setup):
+    _, _, _ = setup
+    path, store_id = _managed_store_path(setup, "winter-runs", failure="missing")
+    path.mkdir(parents=True)
+    database = path / "store.sqlite3"
+    database.touch()
+    assert invoke(setup, "ls", code=3)["error"]["code"] == "ledger_mismatch"
+    assert database.stat().st_size == 0
+    assert not (path / "manifests").exists()
+    assert not (path / "store.sqlite3-wal").exists()
+
+
+def test_serve_selects_default_without_using_the_working_directory(setup, monkeypatch, capsys):
+    env, repo, default = setup
+    managed, store_id = _managed_store_path(setup, "winter-runs")
+    for name in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "PATH"):
+        monkeypatch.setenv(name, env[name])
+    monkeypatch.chdir(repo)
+    request = Client(repo.parent / "serve-client", None, {"kind": "script"})._request("store.hello", {})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
+    assert main(["serve"]) == 0
+    reply = json.loads(capsys.readouterr().out)
+    assert reply["result"]["store_id"] != store_id and (default / "store.sqlite3").is_file()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
+    assert main(["--ledger", managed.name, "serve"]) == 0
+    assert json.loads(capsys.readouterr().out)["result"]["store_id"] == store_id
+
+
+def test_managed_remote_home_does_not_open_a_local_default_store(setup):
+    env, repo, default = setup
+    _bind_project(repo, "winter-runs", "a" * 32)
+    write_config(env, values={"store": {"home": "cluster1", "path": str(default)}})
+    for arguments in (("ls",), ("--ledger", "winter-runs", "store", "stats")):
+        result = invoke(setup, *arguments, code=2)
+        assert "cluster1" in result["error"]["message"]
+    assert not default.exists()
+    write_site(
+        env, "cluster1", alias="gateway", tables={"scheduler": {"driver": "slurm"}, "storage": {"root": "/runs"}}
+    )
+    ledger = invoke(setup, "--ledger", "default", "config", "show")["result"]["ledger"]
+    assert ledger["home"] == "cluster1" and ledger["alias"] == "gateway" and ledger["path"] is None
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_managed_backup_verify_pins_the_copy_identity(setup, live):
+    env, repo, default = setup
+    managed, _ = _managed_store_path(setup, "winter-runs")
+    for root, valid in ((managed, True), (default, False)):
+        snapshot = repo / f"copy-{valid}.sqlite3"
+        with Store(root) as store, sqlite3.connect(snapshot) as destination:
+            store.connection.backup(destination)
+    if not live:
+        managed.rename(repo.parent / "lost-store")
+    for valid in (True, False):
+        snapshot = repo / f"copy-{valid}.sqlite3"
+        result = invoke(setup, "backup", "verify", str(snapshot), code=0 if valid else 3)
+        if valid:
+            assert result["result"]["verified"]
+        else:
+            assert result["error"]["code"] == "ledger_mismatch"
+    assert managed.exists() is live
+    assert (Path(env["XDG_STATE_HOME"]) / "rrun" / "bound" / ("a" * 32)).exists() is live
+
+
+def test_ledger_policy_maps_all_backup_targets_and_off_disk_together(setup, monkeypatch):
+    from rrun.sites.config import load_ledger_config, resolve_ledger
+
+    env, repo, _ = setup
+    path, _ = _managed_store_path(setup, "winter-runs")
+    target = "dir:" + str(repo.parent / "backups")
+    remote = "rclone:remote:/copied/"
+    write_config(
+        env,
+        values={
+            "store": {"ledgers": str(path.parent)},
+            "backup": {"targets": [target, remote], "off_disk": [target]},
+        },
+    )
+    monkeypatch.chdir(repo)
+    ledger = resolve_ledger(load_ledger_config(env))
+    suffix = "/ledgers/" + path.name
+    assert ledger.backup["targets"] == [target + suffix, remote.rstrip("/") + suffix]
+    assert ledger.backup["off_disk"] == [target + suffix]
+    assert ledger.store_config.backup_targets == tuple(ledger.backup["targets"])
+    assert ledger.store_config.backup_off_disk == tuple(ledger.backup["off_disk"])
+
+
 def test_unreachable_spools_then_flushes_and_resolves(setup):
     env, repo, store = setup
     write_site(
@@ -191,7 +743,7 @@ def test_unreachable_spools_then_flushes_and_resolves(setup):
     first = invoke(setup, "project", "init", "--key", "alpha", code=6)
     assert first["error"]["code"] == "write_spooled"
     assert first["result"]["project"]["key"] == "alpha"
-    assert (repo / "rrun-project.toml").exists()
+    assert (repo / ".rrun/project.toml").exists()
     assert invoke(setup, "store", "stats", code=4)["error"]["code"] == "store_unreachable"
     items = invoke(setup, "repair", "spool")["result"]["items"]
     assert len(items) == 1 and items[0]["kind"] == "held"

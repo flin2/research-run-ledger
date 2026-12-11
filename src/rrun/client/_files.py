@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Durable filesystem operations for client state."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -32,12 +33,24 @@ def ensure_directory(directory: Path) -> None:
 
 
 def atomic_json(path: Path, value: object, *, replace: bool = True) -> None:
+    with _atomic_output(path, replace=replace) as stream:
+        json.dump(value, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        stream.write("\n")
+
+
+def atomic_text(path: Path, value: str, *, replace: bool = True) -> None:
+    """Publish a durable UTF-8 file with private permissions."""
+    with _atomic_output(path, replace=replace) as stream:
+        stream.write(value)
+
+
+@contextmanager
+def _atomic_output(path: Path, *, replace: bool):
     descriptor, temporary_name = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            stream.write("\n")
+            yield stream
             stream.flush()
             os.fsync(stream.fileno())
         if replace:

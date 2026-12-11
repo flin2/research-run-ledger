@@ -28,6 +28,18 @@ def test_service_print_json(capsys):
     assert "system scheduler" in result["note"]
 
 
+def test_service_print_all_ledgers(capsys):
+    assert main(["service", "print", "--all-ledgers", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)["result"]
+    plain = service_print(None)
+    for name, content in plain["units"].items():
+        if name.endswith(".timer"):
+            assert result["units"][name] == content
+        else:
+            assert result["units"][name] == content.removesuffix("\n") + " --all-ledgers\n"
+    assert "rrun reconcile --all-ledgers and rrun backup create --all-ledgers" in result["note"]
+
+
 @pytest.mark.systemd
 def test_units_verify(tmp_path):
     if shutil.which("systemd-analyze") is None:

@@ -2,7 +2,7 @@
 
 ResearchRunLedger (`rrun`) records what ran on a research computing site, where it ran, what evidence supports the outcome, and which outputs still need collecting. It stages verified Git snapshots, submits jobs, follows them to a verdict, retrieves sealed outputs and checks when site data can be removed. Slurm, Torque and direct jobs in Linux systemd user units are supported.
 
-One user can keep the SQLite ledger on their workstation or use one store from several workstations over SSH. Your project decides when to start downstream work and which results to accept. `rrun` sends its endpoint code over SSH when needed.
+One user can keep the default SQLite ledger on a workstation or access it over SSH. A project can bind to its own ledger on that same home machine or in its project tree. Your project decides when to start downstream work and which results to accept. `rrun` sends its endpoint code over SSH when needed.
 
 ## Install
 
@@ -38,6 +38,7 @@ rrun clean ./hello --plan
 
 ## More documentation
 
+- [Project ledgers](https://github.com/flin2/research-run-ledger/blob/main/docs/ledgers.md) for setup, binding, backup and handover between workstations.
 - [Configuration and spec examples](https://github.com/flin2/research-run-ledger/tree/main/docs/examples) for Slurm, Torque and direct jobs, plus workstation settings for a local or remote store, transfer commands and notification hooks.
 - [Guide for scripts and agents](https://github.com/flin2/research-run-ledger/blob/main/docs/agents.md) for choosing commands, following events and interpreting exit codes.
 - [Scheduler driver interface](https://github.com/flin2/research-run-ledger/blob/main/docs/drivers.md) for adding a driver.

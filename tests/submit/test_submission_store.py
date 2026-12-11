@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Atomic registration, frozen placement and submission receipts."""
 
+from contextlib import closing
+import sqlite3
 import uuid
 
 import pytest
 
+from rrun.client import Client, InProcessTransport, replay
 from rrun.store import Store
+from rrun.store.maintenance import install_database
 from rrun.store.schema import format_time
 
 RUN = "alpha/20261205T1200Z-abcdef"
@@ -116,6 +120,24 @@ def test_submission_replays_every_write_exactly_once(store):
     )
 
 
+def test_legacy_registration_replays_after_restore(store, tmp_path):
+    source = tmp_path / "backup.sqlite3"
+    with closing(sqlite3.connect(source)) as backup:
+        store.connection.backup(backup)
+    transport = InProcessTransport(store.database_path.parent)
+    client = Client(tmp_path / "client", transport, {"kind": "person", "user": "alice"})
+    original = client.register("run.register", registration())
+    assert original["ok"]
+    install_database(store, source)
+    assert not client.query("run.submission", {"handle": RUN, "project_id": None})["ok"]
+
+    report = replay(client)
+    assert not report["refused"]
+    assert [entry["commit_seq"] for entry in report["applied"]] == [original["commit_seq"]]
+    restored = client.query("run.submission", {"handle": RUN, "project_id": None})
+    assert restored["result"]["run"]["run_id"] == RUN
+
+
 def test_incomplete_receipts_are_atomic(store):
     assert store.serve(request("run.register", registration()))["ok"]
     assert store.serve(request("run.staged", staging()))["ok"]
@@ -142,7 +164,7 @@ def test_cleaned_source_refuses_dependency_atomically(store):
 
 
 def test_lost_registration_reply_reuses_request_id(store, tmp_path):
-    from rrun.client import Client, Unreachable
+    from rrun.client import Unreachable
 
     class DropOnce:
         def __init__(self):

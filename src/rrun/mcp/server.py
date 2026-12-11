@@ -13,8 +13,9 @@ class InvalidParams(Exception):
 
 
 class Server:
-    def __init__(self):
+    def __init__(self, ledger=None):
         self.client = None
+        self.ledger = ledger
 
     def dispatch(self, method, params):
         if method == "initialize":
@@ -35,7 +36,7 @@ class Server:
             from rrun.mcp.tools import call
 
             try:
-                return call(params.get("name"), params.get("arguments", {}), self.client)
+                return call(params.get("name"), params.get("arguments", {}), self.client, self.ledger)
             except ValueError as exc:
                 raise InvalidParams from exc
         raise KeyError(method)
@@ -82,6 +83,6 @@ class Server:
         destination.flush()
 
 
-def serve():
-    Server().serve(sys.stdin, sys.stdout)
+def serve(ledger=None):
+    Server(ledger).serve(sys.stdin, sys.stdout)
     return 0

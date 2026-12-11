@@ -3,11 +3,13 @@
 """Resend one client's acknowledged journal entries into an open replay window."""
 
 import base64
+from contextlib import closing, nullcontext
 from typing import Any
 
-from rrun.client.client import Client
+from rrun.client.client import Client, _locked_write, _raise_reply_error
 from rrun.client.transport import Unreachable
 from rrun.codes import LedgerError
+from rrun.store import open_ledger_database
 
 
 def _entry(request_id: str, commit_seq: int, **details: object) -> dict[str, object]:
@@ -26,6 +28,7 @@ def _retained_manifest(client: Client, request: dict[str, Any]) -> bytes | None:
         return None
 
 
+@_locked_write
 def replay(client: Client) -> dict[str, object]:
     """Resend journaled writes in commit order while the store replay window is open."""
     status_reply = client.query("replay.status", {})
@@ -67,6 +70,16 @@ def replay(client: Client) -> dict[str, object]:
     if type(restored) is not int or type(previously_applied) is not int:
         raise LedgerError("internal", "replay.status returned invalid sequence values")
 
+    ledger = client.ledger
+    with (
+        closing(open_ledger_database(ledger.path / "store.sqlite3", ledger.expected_store_id, mode="ro"))
+        if ledger is not None and ledger.in_project
+        else nullcontext()
+    ) as database:
+        return _replay_entries(client, report, restored, previously_applied, database)
+
+
+def _replay_entries(client, report, restored, previously_applied, database):
     for journal_entry in client.journal.entries():
         request = journal_entry.get("request")
         commit_seq = journal_entry.get("commit_seq")
@@ -76,6 +89,20 @@ def replay(client: Client) -> dict[str, object]:
         if not isinstance(request_id, str):
             raise LedgerError("internal", "journaled request has no request ID")
         if commit_seq <= restored:
+            if database is not None:
+                saved = database.execute(
+                    "SELECT request_id FROM requests WHERE commit_seq = ?", (commit_seq,)
+                ).fetchone()
+                if saved is None or saved[0] != request_id:
+                    report["refused"].append(
+                        _entry(
+                            request_id,
+                            commit_seq,
+                            code="bad_request",
+                            message="the restored ledger lacks this request at its acknowledged sequence",
+                        )
+                    )
+                    continue
             report["already_present"].append(_entry(request_id, commit_seq))
             continue
 
@@ -102,7 +129,15 @@ def replay(client: Client) -> dict[str, object]:
         error = reply.get("error")
         code = error.get("code") if isinstance(error, dict) else None
         details = error.get("details") if isinstance(error, dict) else None
-        if reply.get("ok") is True:
+        if code in {"ledger_missing", "ledger_mismatch", "ledger_diverged", "ledger_conflict"}:
+            _raise_reply_error(reply)
+        if database is not None and "commit_seq" in reply and reply["commit_seq"] != commit_seq:
+            report["refused"].append(
+                _entry(
+                    request_id, commit_seq, code="bad_request", message=f"request is at sequence {reply['commit_seq']}"
+                )
+            )
+        elif reply.get("ok") is True:
             category = "already_present" if commit_seq <= previously_applied else "applied"
             report[category].append(_entry(request_id, commit_seq, reply=reply))
         elif bodyless_manifest and code == "dependency_missing":

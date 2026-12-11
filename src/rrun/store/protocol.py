@@ -76,7 +76,7 @@ OPERATIONS = (
     Operation("run.not_needed", "write", 1),
     Operation("run.cancel", "write", 1),
     Operation("run.alter", "write", 1),
-    Operation("run.register", "write", 1),
+    Operation("run.register", "write", 2),
     Operation("run.staged", "write", 1),
     Operation("run.placed", "write", 1),
     Operation("run.rundir", "write", 1),

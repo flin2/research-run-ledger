@@ -22,13 +22,18 @@ def test_project_keys_ids_and_run_id(monkeypatch):
     monkeypatch.setattr(ids.secrets, "token_hex", lambda size: "f" * (size * 2))
     assert ids.new_project_id() == "f" * 32
     when = datetime(2026, 10, 5, 14, 3, 59, tzinfo=timezone(timedelta(hours=8)))
-    runname = ids.make_runname(when, "0a1b2c")
-    assert runname == "20261005T0603Z-0a1b2c"
-    assert ids.parse_run_id("example/" + runname) == ("example", runname)
+    assert ids.make_runname(when) == "20261005T0603Z-ffffffffffff"
+    runname = ids.make_runname(when, "0a1b2c3d4e5f")
+    assert runname == "20261005T0603Z-0a1b2c3d4e5f"
+    for valid_runname in (runname, "20261005T0603Z-0a1b2c"):
+        assert ids.parse_run_id("example/" + valid_runname) == ("example", valid_runname)
     with pytest.raises(ValueError):
-        ids.make_runname(datetime(2026, 10, 5, 14, 3), "0a1b2c")
+        ids.make_runname(when, "0a1b2c")
     with pytest.raises(ValueError):
-        ids.parse_run_id("example/20261305T0603Z-0a1b2c")
+        ids.make_runname(datetime(2026, 10, 5, 14, 3), "0a1b2c3d4e5f")
+    for invalid_runname in ("20261305T0603Z-0a1b2c", "20261005T0603Z-0a1b2c3"):
+        with pytest.raises(ValueError):
+            ids.parse_run_id("example/" + invalid_runname)
 
 
 def test_parse_job_refs_and_snapshot_names():

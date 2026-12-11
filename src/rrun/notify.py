@@ -12,14 +12,19 @@ import fcntl
 import json
 import subprocess
 
+from rrun.client.client import _raise_reply_error
 from rrun.common.checkpoints import checkpoint
 from rrun.common.sites import ABSENT
+from rrun.store.handover import HANDOVER_ERRORS
 
 TIMEOUT_SECONDS = 30
 
 
 def _result(reply):
     if not reply.get("ok"):
+        error = reply.get("error")
+        if isinstance(error, dict) and error.get("code") in HANDOVER_ERRORS:
+            _raise_reply_error(reply)
         raise RuntimeError(str(reply.get("error", "notification store request failed")))
     return reply["result"]
 
@@ -82,5 +87,7 @@ def deliver(client, config):
                 if error:
                     failures.append({**key, "attempt": attempt, "error": error})
     except Exception as exc:
+        if getattr(exc, "code", None) in HANDOVER_ERRORS:
+            raise
         failures.append({"error": str(exc) or type(exc).__name__})
     return failures

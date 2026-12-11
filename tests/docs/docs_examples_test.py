@@ -10,6 +10,7 @@ from rrun.common.config import config_dir
 from rrun.drivers.base import load_driver
 from rrun.model.spec import read_spec
 from rrun.sites.config import load_ledger_config
+from rrun.sites.project import read_project
 from rrun.sites.tables import load_site_file
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "docs" / "examples"
@@ -32,6 +33,7 @@ def test_example_site(tool_env, key, driver):
     "filename, keys, expected",
     [
         ("config.toml", ("store", "home"), "local"),
+        ("config.toml", ("store", "ledgers"), "$HOME/.local/share/rrun-ledgers"),
         ("config-remote.toml", ("store", "home"), "example-workstation"),
         ("config-transfer.toml", ("transfer", "command"), ["hopcopy"]),
         ("config-notify.toml", ("notify", "run", "finished"), ["/home/alice/bin/notify-run"]),
@@ -52,3 +54,10 @@ def test_example_spec():
     spec = read_spec(EXAMPLES / "run.toml")
     assert spec["site"] == "example-cluster"
     assert spec["expect"] == ["output/hello.txt"]
+
+
+def test_example_project():
+    project = read_project(EXAMPLES / ".rrun" / "project.toml")
+    assert project.key == "example-project" and project.site == "example-cluster"
+    assert project.ledger.name == project.key
+    assert project.ledger.path == ".rrun/ledgers"

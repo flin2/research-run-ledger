@@ -14,9 +14,12 @@ INSTALL_MARKER_NAME = "maintenance.installing.json"
 class FileLock:
     """Hold one advisory lock file until release or context exit."""
 
-    def __init__(self, path: str | os.PathLike[str], mode: int, *, nonblocking: bool = False):
+    def __init__(
+        self, path: str | os.PathLike[str], mode: int, *, nonblocking: bool = False, create_parent: bool = True
+    ):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if create_parent:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self.descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         flags = mode | (fcntl.LOCK_NB if nonblocking else 0)
         try:

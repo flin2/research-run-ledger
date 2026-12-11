@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: Tests
 
-# Linux runs on every push; macOS runs only on the integration and release branches or on request. A private repository runs macOS on its self-hosted runner (labels self-hosted, macOS, tart); a public one uses GitHub's hosted macOS runner, since a self-hosted runner must not take jobs from public pull requests.
 on:
   push:
     branches: [work-p, main-p, main]
@@ -28,11 +27,18 @@ concurrency:
 
 jobs:
   tests:
+    # Set TESTS_RUNS_ON on private repositories to a JSON list of runner label lists, such as [["self-hosted", "Linux"]].
+    # The hosted matrix runs Linux by default and adds macOS on the integration and release branches or on manual dispatch.
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main-p' || github.ref == 'refs/heads/main') && '["linux", "macos"]' || '["linux"]') }}
-    runs-on: ${{ matrix.os == 'macos' && (github.event.repository.private && fromJSON('["self-hosted", "macOS", "tart"]') || 'macos-latest') || 'ubuntu-latest' }}
+        runner: >-
+          ${{ fromJSON(
+            (github.event.repository.private && vars.TESTS_RUNS_ON) ||
+            ((github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main-p' || github.ref == 'refs/heads/main') &&
+              '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]')
+          ) }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       # actions/checkout v6.0.3 or later initializes SHA-256 repositories correctly.

@@ -2,6 +2,7 @@
 [store]
 home = "local"
 path = "$HOME/.local/share/rrun"
+ledgers = "$HOME/.local/share/rrun-ledgers"
 
 [backup]
 # Set both entries to the same directory on a mounted filesystem separate from the store.

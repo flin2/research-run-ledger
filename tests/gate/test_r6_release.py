@@ -95,7 +95,7 @@ def test_two_workstations_recover_after_home_loss(tmp_path, scheduler, monkeypat
     git(project, "config", "user.email", "example@example.invalid")
     git(project, "config", "user.name", "Example")
     call(home_env, project, "project", "init", "--key", "example-project", "--site", "test")
-    git(project, "add", "rrun-project.toml")
+    git(project, "add", ".rrun/project.toml")
     (project / "run.sh").touch(mode=0o755)
     shape(project)
     colleague_project = colleague / "project"

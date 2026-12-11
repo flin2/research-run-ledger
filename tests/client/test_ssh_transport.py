@@ -13,6 +13,7 @@ import pytest
 
 from rrun.client.client import Client
 from rrun.client.transport import SSHStoreTransport, Unreachable
+from rrun.codes import LedgerError
 from rrun.common.session import ssh_argv
 from support.sites import tool_env, write_config
 from support.sshd import PrivateSSHServer
@@ -42,6 +43,27 @@ def test_ssh_failed_or_cut_reply_reports_the_cause(stdout, code, message):
     with patch("rrun.client.transport.subprocess.run", return_value=result), pytest.raises(Unreachable) as caught:
         transport.send({"request_id": "x"})
     assert caught.value.message == message
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "stderr", "too_old"),
+    [
+        (2, b"rrun: unrecognized arguments: --existing-only\n  fix: rrun --help\n", True),
+        (2, b"rrun: unrecognized arguments: --ledger weekly\n", False),
+        (255, b"rrun: unrecognized arguments: --existing-only\n", False),
+        (255, b"Permission denied (publickey).\n", False),
+        (127, b"rrun: command not found\n", False),
+    ],
+)
+def test_only_an_actual_unsupported_serve_option_identifies_an_old_home(exit_code, stderr, too_old):
+    transport = SSHStoreTransport("cluster1", home="example-home", existing_only=True)
+    result = subprocess.CompletedProcess([], exit_code, b"", stderr)
+    error = LedgerError if too_old else Unreachable
+    with patch("rrun.client.transport.subprocess.run", return_value=result), pytest.raises(error) as caught:
+        transport.send({"request_id": "x"})
+    if too_old:
+        assert caught.value.code == "store_too_old"
+        assert caught.value.fix == "upgrade rrun on example-home"
 
 
 @pytest.mark.sshd

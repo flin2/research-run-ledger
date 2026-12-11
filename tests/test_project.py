@@ -28,7 +28,7 @@ def test_init_project_writes_and_reads_project_file(tmp_path):
     )
     file_path = tmp_path / PROJECT_FILENAME
     assert read_project(file_path) == project
-    assert file_path.read_text(encoding="utf-8").startswith('schema = 1\n\n[project]\nkey = "example-project"\nid = "')
+    assert file_path.read_text(encoding="utf-8").startswith('schema = 2\n\n[project]\nkey = "example-project"\nid = "')
     with pytest.raises(codes.LedgerError) as error:
         init_project(tmp_path, key="example-project")
     assert error.value.code == "project_exists"
@@ -104,7 +104,7 @@ def test_find_project_in_linked_worktree(tmp_path):
     _git(repository, "init", "-q")
     init_project(repository, key="example")
     (repository / "tracked.txt").write_text("content", encoding="utf-8")
-    _git(repository, "add", "rrun-project.toml", "tracked.txt")
+    _git(repository, "add", ".rrun/project.toml", "tracked.txt")
     subprocess.run(
         [
             "git",
@@ -143,3 +143,30 @@ def test_find_project_in_linked_worktree(tmp_path):
     assert found == read_project(worktree / PROJECT_FILENAME)
     assert found.root == worktree.resolve()
     assert os.path.isfile(worktree / ".git")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("name", '"default"'),
+        ("name", '"../elsewhere"'),
+        ("name", '"not--a--name"'),
+        ("id", '"' + "A" * 32 + '"'),
+        ("id", '"123"'),
+        ("path", '"/absolute"'),
+        ("path", '""'),
+    ],
+)
+def test_project_reader_checks_ledger_binding_fields(tmp_path, field, value):
+    init_project(tmp_path, key="example")
+    path = tmp_path / PROJECT_FILENAME
+    fields = {"name": '"example"', "id": '"' + "a" * 32 + '"'}
+    fields[field] = value
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("\n[ledger]\n")
+        for key, value in fields.items():
+            stream.write(f"{key} = {value}\n")
+    with pytest.raises(codes.LedgerError) as error:
+        read_project(tmp_path)
+    assert error.value.code == "project_file_invalid"
+    assert error.value.details["key"] == "ledger." + field

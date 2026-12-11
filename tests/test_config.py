@@ -29,7 +29,11 @@ def test_sample_and_sources(files):
     _, env = files
     config = load_ledger_config(env)
     assert config.aliases == {"cluster1": "cluster1-gw"}
-    assert config.values["store"] == {"home": "local", "path": "$HOME/.local/share/rrun"}
+    assert config.values["store"] == {
+        "home": "local",
+        "path": "$HOME/.local/share/rrun",
+        "ledgers": "$HOME/.local/share/rrun-ledgers",
+    }
     assert config.values["transfer"]["command"] is ABSENT
     assert config.values["backup"] == {
         "targets": ["dir:/path/to/backup/rrun", "rclone:REMOTE:PATH"],

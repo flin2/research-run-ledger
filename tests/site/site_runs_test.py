@@ -123,7 +123,7 @@ def test_site_run(key):
         '[resources]\ncpus = 1\nmemory = "256M"\nwalltime = "00:05:00"\n',
         encoding="utf-8",
     )
-    subprocess.run(["git", "add", "rrun-project.toml", "run.sh", "run.toml"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "add", ".rrun/project.toml", "run.sh", "run.toml"], cwd=repo, env=env, check=True)
     subprocess.run(
         [
             "git",

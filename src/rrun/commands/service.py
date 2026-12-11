@@ -7,6 +7,7 @@ import sys
 
 
 def service_print(args):
+    suffix = " --all-ledgers" if getattr(args, "all_ledgers", False) else ""
     command = os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "rrun")
     # systemd's unit parser expands percent specifiers and its command parser expands dollars.
     command = command.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
@@ -18,7 +19,7 @@ def service_print(args):
         base = "rrun-" + name
         units[base + ".service"] = (
             f"[Unit]\nDescription=ResearchRunLedger {name}\n\n[Service]\nType=oneshot\n"
-            f'ExecStart="{command}" {arguments}\n'
+            f'ExecStart="{command}" {arguments}{suffix}\n'
         )
         units[base + ".timer"] = (
             f"[Unit]\nDescription=ResearchRunLedger {name} timer\n\n[Timer]\n"
@@ -26,7 +27,10 @@ def service_print(args):
         )
     return {
         "units": units,
-        "note": "Without systemd, schedule rrun reconcile and rrun backup create with the system scheduler.",
+        "note": (
+            f"Without systemd, schedule rrun reconcile{suffix} and rrun backup create{suffix} "
+            "with the system scheduler."
+        ),
     }
 
 
@@ -38,6 +42,7 @@ def add_commands(commands, options):
     parent = commands.add_parser("service", epilog="rrun service print")
     options(parent)
     children = parent.add_subparsers(dest="service_command")
-    child = children.add_parser("print", epilog="rrun service print")
+    child = children.add_parser("print", epilog="rrun service print\nrrun service print --all-ledgers")
     options(child)
+    child.add_argument("--all-ledgers", action="store_true")
     child.set_defaults(handler=service_print, renderer=_render)

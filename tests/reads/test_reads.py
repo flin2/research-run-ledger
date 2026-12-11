@@ -205,20 +205,20 @@ def test_paged_manifest_and_jobs(seeded):
         assert second["cursor"] is None
 
 
-def test_command_does_not_flush_or_create_client_state(seeded, monkeypatch):
+def test_command_does_not_flush_or_create_client_state(seeded, monkeypatch, tool_env):
+    from pathlib import Path
     from types import SimpleNamespace
     from rrun.client.client import Client
     from rrun.commands import reads
+    from support.sites import write_config
 
     def forbidden(*args, **kwargs):
         raise AssertionError("read constructed or flushed a durable client")
 
     monkeypatch.setattr(Client, "__init__", forbidden)
     monkeypatch.setattr(Client, "flush", forbidden)
-    config = SimpleNamespace(values={"store": {"home": "local"}, "observe": {"unknown_poll_days": 14}})
-    monkeypatch.setattr(reads, "load_ledger_config", lambda: config)
-    monkeypatch.setattr(reads, "expanded_store_path", lambda _: seeded.path)
-    monkeypatch.setattr(reads, "store_config", lambda _: None)
+    write_config(tool_env, values={"store": {"path": str(seeded.path)}})
+    monkeypatch.chdir(seeded.path.parent)
     before = seeded.connection.total_changes
     args = SimpleNamespace(
         **{
@@ -238,6 +238,7 @@ def test_command_does_not_flush_or_create_client_state(seeded, monkeypatch):
     )
     assert len(reads.ls(args)["items"]) == 5
     assert seeded.connection.total_changes == before
+    assert not (Path(tool_env["XDG_STATE_HOME"]) / "rrun").exists()
 
 
 def test_array_evidence_is_paged_with_jobs(seeded):

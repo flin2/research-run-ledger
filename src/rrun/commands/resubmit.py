@@ -11,6 +11,7 @@ import os
 import rrun.endpoint as endpoint
 from rrun.codes import LedgerError
 from rrun.commands import admin, submit
+from rrun.commands.reads import action_run
 from rrun.common.checkpoints import checkpoint
 from rrun.common.output import render_result, stamp_observed
 from rrun.common.session import endpoint_modules, open_site_session
@@ -101,7 +102,7 @@ def execute(args):
     """Register, submit, and record one recoverable retry batch."""
     config = load_ledger_config()
     client = admin.build_client(args, config)
-    resolved = submit._get_run(client, args.run)
+    resolved = action_run(client, args.run, operation="run.submission", config=config)
     run = resolved["run"]
     # These refusals precede the renderer probe, which needs a staged directory and site.
     if run["launch_state"] == "abandoned":

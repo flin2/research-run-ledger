@@ -2,18 +2,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read-only cleanup plans and resumable removal of reserved site targets."""
 
+from contextlib import closing, contextmanager, nullcontext
 from fnmatch import fnmatchcase
+import sqlite3
 
 import rrun.endpoint as endpoint
 from rrun.client.transport import Unreachable
 from rrun.codes import LedgerError
 from rrun.commands import inspect, observe
 from rrun.commands.admin import _result
+from rrun.commands.reads import action_run
 from rrun.common.checkpoints import checkpoint
 from rrun.common.output import ToolError
 from rrun.common.session import endpoint_modules, open_site_session
 from rrun.common.sites import ABSENT
 from rrun.sites.project import expand_run_handle
+from rrun.store import open_ledger_database
+from rrun.store.handover import check_conflict
 from rrun.store.schema import format_time, parse_time
 
 
@@ -72,6 +77,23 @@ def _site_targets(session, site, driver, resolved, context, attested, discard_un
     )
 
 
+@contextmanager
+def _guard_removal(client):
+    handover = getattr(client.transport, "handover", None)
+    if handover is None:
+        yield
+        return
+    ledger = client.ledger
+    with handover.locked():
+        check_conflict(ledger.path)
+        with closing(open_ledger_database(ledger.path / "store.sqlite3", ledger.expected_store_id, mode="ro")) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            if handover.check(conn, client.client_id):
+                raise LedgerError("maintenance", "the store is replaying restored writes")
+        yield
+
+
 def _resume(client, session, row, run, context, *, plan):
     saved = context["reservation"]
     if saved is None:
@@ -79,16 +101,17 @@ def _resume(client, session, row, run, context, *, plan):
     states = {target["target_id"]: target["state"] for target in context["targets"]}
     if states.keys() != {target["target_id"] for target in saved["targets"]}:
         raise LedgerError("clean_plan_changed", "recorded targets differ from the reservation")
-    removed = session.request(
-        "clean_preflight" if plan else "clean_apply",
-        {
-            "run_id": run["run_id"],
-            "root": run["run_root"],
-            "store_id": context["store_id"],
-            "targets": [{**target, "state": states[target["target_id"]]} for target in saved["targets"]],
-        },
-        timeout=120,
-    )
+    with nullcontext() if plan else _guard_removal(client):
+        removed = session.request(
+            "clean_preflight" if plan else "clean_apply",
+            {
+                "run_id": run["run_id"],
+                "root": run["run_root"],
+                "store_id": context["store_id"],
+                "targets": [{**target, "state": states[target["target_id"]]} for target in saved["targets"]],
+            },
+            timeout=120,
+        )
     row["observed_at"] = format_time()
     if plan:
         return
@@ -108,7 +131,10 @@ def _blocker(exc):
 
 
 def _run(client, config, args, handle, row, *, scheduled=False):
-    resolved = _read(client, "run.submission", {"handle": expand_run_handle(handle), "project_id": None})
+    if scheduled:
+        resolved = _read(client, "run.submission", {"handle": expand_run_handle(handle), "project_id": None})
+    else:
+        resolved = action_run(client, handle, operation="run.submission", query=_read, config=config)
     run = resolved["run"]
     run_id = run["run_id"]
     context = _read(client, "clean.context", {"run_id": run_id})

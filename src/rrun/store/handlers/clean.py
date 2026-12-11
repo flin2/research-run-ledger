@@ -141,9 +141,13 @@ def blockers(
             from rrun.store import StoreConfig
 
             config = StoreConfig()
-        copies = qualifying_copies(db, config, run["current_seal_digest"])
+        copies = qualifying_copies(db, config, run["current_seal_digest"], backup_only=config.in_project)
         if not copies:
-            add("clean_manifest_on_store", "current sealed manifest has no copy off the home disk")
+            if config.in_project:
+                add("clean_manifest_on_store", "current sealed manifest has no verified off-disk backup copy")
+                found[-1]["fix"] = "run rrun backup create with an off-disk backup target configured"
+            else:
+                add("clean_manifest_on_store", "current sealed manifest has no copy off the home disk")
     holds = db.execute(
         "SELECT r.run_id FROM checkpoint_deps d JOIN runs r ON r.run_id = d.run_id "
         "WHERE d.checkpoint_run_id = ? AND r.launch_state <> 'abandoned' AND "

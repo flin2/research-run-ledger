@@ -171,11 +171,25 @@ register(
 )
 register("store_unreachable", UNREACHABLE, retry=True)
 register("store_operation_unknown", USAGE)
+register("store_too_old", REFUSED, fix="upgrade rrun on the store's home machine")
 register("busy", REFUSED, retry=True)
 
 
 # core/cli
 register("store_not_local", USAGE)
+register("ledger_missing", REFUSED, fix="check the ledger location and its store database")
+register("ledger_mismatch", REFUSED, fix="restore the expected ledger database before retrying")
+register(
+    "ledger_diverged",
+    REFUSED,
+    fix="restore the expected ledger or run rrun repair diverged --accept --reason REASON",
+)
+register(
+    "ledger_conflict",
+    REFUSED,
+    fix="review the ledger directory, set aside any conflict copies, or restore a verified backup",
+)
+register("project_bound", REFUSED)
 register("spool_entry_not_found", USAGE)
 register("replay_incomplete", INCOMPLETE, retry=True)
 register("replay_window_changed", REFUSED, fix="rrun repair replay")

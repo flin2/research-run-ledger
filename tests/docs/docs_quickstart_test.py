@@ -74,9 +74,20 @@ def test_quickstart(tmp_path, scheduler, monkeypatch):
     assert output.read_text() == "Hello from the run\n"
     assert (output.parents[1] / "run-card.json").is_file()
     store = subprocess.run(
-        ["rrun", "show", "./hello", "--json"], cwd=project, capture_output=True, text=True, check=True
+        ["rrun", "--ledger", "default", "show", "./hello", "--json"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     facts = json.loads(store.stdout)["result"]["facts"]
     assert facts["retrieval"]["state"] == "complete"
     assert facts["site_data"] == "cleaned"
     assert not any(path.is_dir() for path in (root / "example-project" / "runs").iterdir())
+
+    ledgers = subprocess.run(
+        ["rrun", "ledger", "ls", "--json"], cwd=project, capture_output=True, text=True, check=True
+    )
+    (managed,) = json.loads(ledgers.stdout)["result"]["items"]
+    assert managed["name"] == "example-project"
+    assert managed["run_count"] == 0

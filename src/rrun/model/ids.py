@@ -11,8 +11,8 @@ from rrun.codes import LedgerError
 
 
 _PROJECT_KEY_RE = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
-_RUNNAME_RE = re.compile(r"^\d{8}T\d{4}Z-[0-9a-f]{6}$")
-_PROJECT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_RUNNAME_RE = re.compile(r"^\d{8}T\d{4}Z-[0-9a-f]{6}(?:[0-9a-f]{6})?$")
+_STORE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _GIT_COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -41,18 +41,23 @@ def suggest_project_key(directory_name: str) -> str:
     return validate_project_key(candidate)
 
 
+def is_store_id(value: Any) -> bool:
+    """Return whether a store or project ID is 32 lowercase hexadecimal characters."""
+    return isinstance(value, str) and _STORE_ID_RE.fullmatch(value) is not None
+
+
 def new_project_id() -> str:
     """Return a random 32-character lowercase hexadecimal project ID."""
     return secrets.token_hex(16)
 
 
 def make_runname(when: datetime, random_part: Optional[str] = None) -> str:
-    """Format an aware time as a UTC-minute RUNNAME with six lowercase hex characters."""
+    """Format an aware time as a UTC-minute RUNNAME with twelve lowercase hex characters."""
     if when.tzinfo is None or when.utcoffset() is None:
         raise ValueError("RUNNAME requires a timezone-aware datetime")
-    suffix = secrets.token_hex(3) if random_part is None else random_part
-    if not isinstance(suffix, str) or re.fullmatch(r"[0-9a-f]{6}", suffix) is None:
-        raise ValueError("RUNNAME random part must be six lowercase hexadecimal characters")
+    suffix = secrets.token_hex(6) if random_part is None else random_part
+    if not isinstance(suffix, str) or re.fullmatch(r"[0-9a-f]{12}", suffix) is None:
+        raise ValueError("RUNNAME random part must be twelve lowercase hexadecimal characters")
     utc_minute = when.astimezone(timezone.utc)
     return utc_minute.strftime("%Y%m%dT%H%MZ") + "-" + suffix
 

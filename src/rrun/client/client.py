@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Client orchestration for write spooling, direct registration and reads."""
 
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from functools import wraps
 import base64
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 import uuid
 
 from rrun.codes import LedgerError, lookup
@@ -18,6 +20,9 @@ from rrun.client.spool import FlushReport, Spool, spool_name
 from rrun.client.transport import Unreachable
 from rrun.store.protocol import PROTOCOL_VERSION
 from rrun.store.schema import format_time
+
+if TYPE_CHECKING:
+    from rrun.sites.config import ResolvedLedger
 
 
 def _error_reply(rid: str, code: str, message: str, **details: object) -> dict[str, object]:
@@ -54,7 +59,7 @@ def _raise_reply_error(reply: Mapping[str, Any]) -> None:
     details = error.get("details")
     if not isinstance(details, Mapping):
         details = {}
-    fix = error.get("fix") if code == "sqlite_too_old" else None
+    fix = error.get("fix") if code in {"sqlite_too_old", "store_too_old", "maintenance", "ledger_diverged"} else None
     raise LedgerError(code, str(error.get("message", code)), fix=fix if isinstance(fix, str) else None, **dict(details))
 
 
@@ -90,23 +95,51 @@ def _saved_registration(directory: Path, request_id: str) -> tuple[Path, dict[st
     )
 
 
+def _locked_write(method):
+    @wraps(method)
+    def call(client, *args, **kwargs):
+        with client.write_lock():
+            return method(client, *args, **kwargs)
+
+    return call
+
+
 class Client:
     """Durable client for one state directory, store transport and actor identity."""
 
-    def __init__(self, state_dir: str | os.PathLike[str], transport: Any, actor: Mapping[str, str]):
+    def __init__(
+        self,
+        state_dir: str | os.PathLike[str],
+        transport: Any,
+        actor: Mapping[str, str],
+        *,
+        ledger: "ResolvedLedger | None" = None,
+    ):
         if not isinstance(actor, Mapping):
             raise TypeError("actor must be a mapping")
         self.state_dir = Path(state_dir)
         ensure_directory(self.state_dir)
         self.transport = transport
+        self.ledger = ledger
         self.actor = dict(actor)
         self.host_id = host_identity()
         self.client_id = client_identity(self.state_dir, self.host_id)
-        self.spool = Spool(self.state_dir)
-        self.journal = Journal(self.state_dir)
+        handover = getattr(self.transport, "handover", None)
+        with handover.locked() if handover is not None else nullcontext():
+            self.spool = Spool(self.state_dir)
+            self.journal = Journal(self.state_dir)
         self._operations: dict[str, int] | None = None
         self._hello_versions: dict[str, object] = {}
         self._manifest_uploading = False
+
+    @contextmanager
+    def write_lock(self):
+        """Keep local journal and pending writes together during a divergence repair."""
+        handover = getattr(self.transport, "handover", None)
+        with handover.locked() if handover is not None else nullcontext():
+            if handover is not None:
+                handover.require_repair_complete()
+            yield
 
     def _request(self, op: str, args: Mapping[str, Any]) -> dict[str, Any]:
         return {
@@ -171,6 +204,27 @@ class Client:
                 operations=operations,
             )
 
+    def require_operation_version(self, op: str, minimum: int, *, upgrade_target: str) -> None:
+        """Check a capability before starting work that depends on it."""
+        try:
+            operations = self._operations if self._operations is not None else self._hello()
+        except Unreachable as exc:
+            raise LedgerError(
+                "store_unreachable",
+                "could not reach the store for operation 'store.hello' ({})".format(exc.message),
+                operation="store.hello",
+            ) from exc
+        if operations.get(op, 0) < minimum:
+            raise LedgerError(
+                "store_too_old",
+                f"store does not advertise {op} version {minimum} or newer",
+                fix=f"upgrade rrun on {upgrade_target}",
+                operation=op,
+                required_version=minimum,
+                store_version=operations.get(op),
+            )
+
+    @_locked_write
     def flush(self) -> FlushReport:
         """Flush pending requests after checking each one against store capabilities."""
         report = self.spool.flush(self.transport, self.journal, self._before_send)
@@ -186,6 +240,7 @@ class Client:
             raise LedgerError("bad_request", "spooled request has no operation name")
         self._ensure_operation(operation)
 
+    @_locked_write
     def write(self, op: str, args: Mapping[str, Any]) -> dict[str, Any]:
         """Spool one write, flush in order, and return its reply or incomplete outcome."""
         if op == "observe.lock":
@@ -220,7 +275,14 @@ class Client:
             reason = error.get("code") or disposition
             reason_message = error.get("message") or disposition
 
-        if reason == "sqlite_too_old":
+        if reason in {
+            "sqlite_too_old",
+            "store_too_old",
+            "ledger_missing",
+            "ledger_mismatch",
+            "ledger_diverged",
+            "ledger_conflict",
+        }:
             return {"protocol": PROTOCOL_VERSION, "request_id": request_id, "ok": False, "error": report.stopped_error}
         return _error_reply(
             request_id,
@@ -233,6 +295,7 @@ class Client:
             reason_message=reason_message,
         )
 
+    @_locked_write
     def register(self, op: str, args: Mapping[str, Any], *, request_id: str | None = None) -> dict[str, Any]:
         """Send a non-spooled write, saving its envelope until the reply is journaled.
 
@@ -275,10 +338,19 @@ class Client:
             self.journal.record(path.name, request, reply)
             path.unlink(missing_ok=True)
             fsync_directory(directory)
+        elif request["op"] == "project.register":
+            error = reply.get("error")
+            details = (
+                error.get("details") if isinstance(error, Mapping) and error.get("code") == "project_bound" else None
+            )
+            if isinstance(details, Mapping) and details.get("previously_committed") is False:
+                path.unlink(missing_ok=True)
+                fsync_directory(directory)
         if request["op"] == "replay.close" and reply.get("ok") is True:
             self.flush()
         return reply
 
+    @_locked_write
     def close_replay(self, reason: str, *, request_id: str | None = None) -> dict[str, Any]:
         """Close replay directly, then flush pending writes after acknowledgement."""
         if request_id is not None:
@@ -336,6 +408,7 @@ class Client:
                 operation=op,
             ) from exc
 
+    @_locked_write
     def upload_manifest(self, manifest_bytes: bytes, role: str = "seal") -> dict[str, Any]:
         """Retain canonical compressed manifest bytes before sending ``manifest.put``."""
         from rrun.store.manifests import validate_compressed_manifest

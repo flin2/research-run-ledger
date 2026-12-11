@@ -16,7 +16,7 @@ import uuid
 from typing import Any
 
 from rrun.codes import LedgerError
-from rrun.store import _sqlite_is_busy
+from rrun.store import _sqlite_is_busy, open_ledger_database
 from rrun.store.locks import FileLock, install_marker_path, maintenance_lock_path
 from rrun.store.queries import latest_commit_sequence
 from rrun.store.schema import SCHEMA_VERSION, format_time, user_tables
@@ -318,6 +318,7 @@ def install_database(
     *,
     allow_other_store: bool = False,
     allow_unknown_store: bool = False,
+    expected_store_id: str | None = None,
     before_install=None,
 ) -> dict[str, object]:
     """Install a validated database, keep one pre-restore copy, then open replay."""
@@ -334,14 +335,18 @@ def install_database(
     with FileLock(maintenance_lock_path(store_dir), fcntl.LOCK_EX):
         marker_path = install_marker_path(store_dir)
         marker = _read_marker(marker_path)
+        resuming = marker is not None
         if marker is None:
             if before_install is not None:
                 from rrun.common.checkpoints import checkpoint
 
                 checkpoint("restore.paused")
-                before_install()
             try:
                 source_store_id = _stage_database(source_path, staged)
+                if expected_store_id is not None and source_store_id != expected_store_id:
+                    raise LedgerError(
+                        "ledger_mismatch", f"backup store ID is {source_store_id} (expected {expected_store_id})"
+                    )
                 live_exists, live_store_id, readable = _live_store(database)
                 if not (
                     source_store_id == live_store_id
@@ -354,6 +359,8 @@ def install_database(
                         source_store_id=source_store_id,
                         live_store_id=live_store_id,
                     )
+                if before_install is not None:
+                    before_install()
             except BaseException:
                 staged.unlink(missing_ok=True)
                 _remove_sidecars(staged)
@@ -387,6 +394,15 @@ def install_database(
         ):
             raise LedgerError("install_source_invalid", "the install marker is invalid")
 
+        # Recreate the staged copy from the validated selection if installation stopped before recording the rename.
+        if resuming and phase != "renamed" and (before_install is not None or not staged.exists()):
+            _stage_database(source_path, staged)
+
+        if expected_store_id is not None:
+            candidate = staged if phase != "renamed" and staged.is_file() else database
+            with closing(open_ledger_database(candidate, expected_store_id, mode="ro")):
+                pass
+
         if phase == "staged":
             if not staged.is_file():
                 raise LedgerError("install_source_invalid", "the staged database is missing")
@@ -414,9 +430,8 @@ def install_database(
                         if hasattr(store, "_refresh_connection"):
                             store._refresh_connection(force=True)
                     raise
-            elif not database.is_file():
-                raise LedgerError("install_source_invalid", "the installed database is missing")
-            # The atomic rename consumes the staged file even if the phase update is interrupted.
+            else:
+                raise LedgerError("install_source_invalid", "the staged database is missing")
             _fsync_directory(store_dir)
             marker["phase"] = "renamed"
             _write_marker(marker_path, marker)

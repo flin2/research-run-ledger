@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Put rrun on the SSH session's PATH on the store workstation and set its store.home to "local".
+# Put rrun on the SSH session's PATH on the store workstation. Set store.home to "local" and set store.path and store.ledgers there.
 # Install sites/example-workstation.toml on this client and configure its SSH alias.
 [store]
 home = "example-workstation"

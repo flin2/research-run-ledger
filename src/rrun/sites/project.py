@@ -5,17 +5,35 @@
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 import tomllib
 from typing import Any, Optional, Tuple
 
+from rrun.client._files import atomic_text, ensure_directory, fsync_directory
 from rrun.codes import LedgerError
-from rrun.model.ids import is_project_key, new_project_id, suggest_project_key, validate_project_key
+from rrun.model.ids import is_project_key, is_store_id, new_project_id, suggest_project_key, validate_project_key
 
 
-PROJECT_FILENAME = "rrun-project.toml"
+PROJECT_FILENAME = ".rrun/project.toml"
+LEGACY_PROJECT_FILENAME = "rrun-project.toml"
+
+
+@dataclass(frozen=True)
+class LedgerBinding:
+    """The ledger identity recorded in a project file."""
+
+    name: str
+    id: str
+    path: str | None = None
+
+    @property
+    def directory_name(self) -> str:
+        return f"{self.name}-{self.id}"
+
+
+def is_ledger_name(value: Any) -> bool:
+    return value != "default" and is_project_key(value)
 
 
 @dataclass(frozen=True)
@@ -28,6 +46,7 @@ class Project:
     retrieval_root: str
     expect: Tuple[str, ...]
     root: Path
+    ledger: LedgerBinding | None = None
 
 
 def _error(path: Path, key: str, reason: str) -> None:
@@ -77,27 +96,52 @@ def _toml_value(value: Any) -> str:
     raise TypeError("unsupported TOML value type {!r}".format(type(value).__name__))
 
 
+def _binding_lines(binding: LedgerBinding) -> list[str]:
+    lines = [f"name = {_toml_value(binding.name)}", f"id = {_toml_value(binding.id)}"]
+    if binding.path is not None:
+        lines.append(f"path = {_toml_value(binding.path)}")
+    return lines
+
+
 def _render_project(project: Project) -> str:
-    lines = ["schema = 1", "", "[project]", "key = {}".format(_toml_value(project.key))]
+    lines = ["schema = 2", "", "[project]", "key = {}".format(_toml_value(project.key))]
     lines.append("id = {}".format(_toml_value(project.id)))
     lines.extend(["", "[defaults]"])
     if project.site is not None:
         lines.append("site = {}".format(_toml_value(project.site)))
     lines.append("retrieval_root = {}".format(_toml_value(project.retrieval_root)))
     lines.append("expect = {}".format(_toml_value(project.expect)))
+    if project.ledger is not None:
+        lines.extend(["", "[ledger]", *_binding_lines(project.ledger)])
     return "\n".join(lines) + "\n"
 
 
-def _project_file(path: Any) -> Path:
-    candidate = Path(path)
-    if candidate.is_dir():
-        return candidate / PROJECT_FILENAME
-    return candidate
+def project_file(root: Path) -> Path:
+    """Locate the project file at a root and refuse competing files."""
+    current = root / PROJECT_FILENAME
+    legacy = root / LEGACY_PROJECT_FILENAME
+    if os.path.lexists(legacy):
+        if os.path.lexists(current):
+            _error(current, "file", f"both project files exist; remove {legacy}")
+        return legacy
+    return current
 
 
 def read_project(path: Any) -> Project:
     """Read and validate a project TOML file, naming invalid keys in errors."""
-    file_path = _project_file(path)
+    candidate = Path(path)
+    if candidate.is_dir():
+        file_path = project_file(candidate)
+    elif candidate.name == LEGACY_PROJECT_FILENAME:
+        project_file(candidate.parent)
+        file_path = candidate
+    elif candidate.name == "project.toml" and candidate.parent.name == ".rrun":
+        project_file(candidate.parent.parent)
+        file_path = candidate
+    else:
+        file_path = candidate
+    legacy = file_path.name == LEGACY_PROJECT_FILENAME
+    schema = 1 if legacy else 2
     try:
         raw = file_path.read_text(encoding="utf-8")
         data = tomllib.loads(raw)
@@ -105,13 +149,15 @@ def read_project(path: Any) -> Project:
         _error(file_path, "file", "cannot read valid TOML ({})".format(exc))
 
     allowed_top = {"schema", "project", "defaults"}
+    if not legacy:
+        allowed_top.add("ledger")
     for name in data:
         if name not in allowed_top:
             _error(file_path, name, "unknown key")
     if "schema" not in data:
         _error(file_path, "schema", "missing required key")
-    if type(data["schema"]) is not int or data["schema"] != 1:
-        _error(file_path, "schema", "must be integer 1")
+    if type(data["schema"]) is not int or data["schema"] != schema:
+        _error(file_path, "schema", f"must be integer {schema}")
     if "project" not in data:
         _error(file_path, "project", "missing required table")
     project_table = data["project"]
@@ -127,7 +173,7 @@ def read_project(path: Any) -> Project:
     project_id = project_table["id"]
     if not isinstance(key, str) or not is_project_key(key):
         _error(file_path, "project.key", "is not a valid project key")
-    if not isinstance(project_id, str) or re.fullmatch(r"[0-9a-f]{32}", project_id) is None:
+    if not is_store_id(project_id):
         _error(file_path, "project.id", "must be 32 lowercase hexadecimal characters")
 
     defaults = data.get("defaults", {})
@@ -152,7 +198,67 @@ def read_project(path: Any) -> Project:
                 "defaults.expect[{}]".format(index),
                 "must be a relative glob without '..'",
             )
-    return Project(key, project_id, site, retrieval_root, tuple(expectations), file_path.parent.resolve())
+    ledger = None
+    if "ledger" in data:
+        binding = data["ledger"]
+        if not isinstance(binding, dict):
+            _error(file_path, "ledger", "must be a table")
+        for name in binding:
+            if name not in {"name", "id", "path"}:
+                _error(file_path, "ledger." + name, "unknown key")
+        ledger = _parse_binding(file_path, binding)
+    root = file_path.parent
+    if not legacy and root.name == ".rrun":
+        root = root.parent
+    return Project(key, project_id, site, retrieval_root, tuple(expectations), root.resolve(), ledger)
+
+
+def _parse_binding(file_path: Path, binding: dict[str, Any]) -> LedgerBinding:
+    if not is_ledger_name(binding.get("name")):
+        _error(file_path, "ledger.name", "must be a project key other than 'default'")
+    if not is_store_id(binding.get("id")):
+        _error(file_path, "ledger.id", "must be 32 lowercase hexadecimal characters")
+    path = binding.get("path")
+    if path is not None and (not isinstance(path, str) or not path or "\0" in path or Path(path).is_absolute()):
+        _error(file_path, "ledger.path", "must be a nonempty relative path")
+    return LedgerBinding(binding["name"], binding["id"], path)
+
+
+def remembered_binding(state: Path, project: Project) -> LedgerBinding | None:
+    """Read the last validated binding seen for this project on this workstation."""
+    file = state / "bound" / project.id
+    try:
+        binding = tomllib.loads(file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (UnicodeError, tomllib.TOMLDecodeError) as exc:
+        _error(file, "ledger", f"cannot read binding memory ({exc})")
+    for name in binding:
+        if name not in {"name", "id", "path"}:
+            _error(file, "ledger." + name, "unknown key")
+    return _parse_binding(file, binding)
+
+
+def remember_binding(state: Path, project: Project, binding: LedgerBinding) -> None:
+    """Keep a durable copy of a validated binding without modifying the checkout."""
+    file = state / "bound" / project.id
+    data = "\n".join(_binding_lines(binding)) + "\n"
+    try:
+        if file.read_text(encoding="utf-8") == data:
+            return
+    except (FileNotFoundError, UnicodeError):
+        pass
+    ensure_directory(file.parent)
+    atomic_text(file, data)
+
+
+def forget_binding(state: Path, project: Project) -> None:
+    file = state / "bound" / project.id
+    try:
+        file.unlink()
+    except FileNotFoundError:
+        return
+    fsync_directory(file.parent)
 
 
 def init_project(
@@ -164,8 +270,8 @@ def init_project(
 ) -> Project:
     """Write a new tracked project file with a generated unique project ID."""
     root = Path(repo_root).resolve()
-    file_path = root / PROJECT_FILENAME
-    if os.path.lexists(str(file_path)):
+    file_path = project_file(root)
+    if os.path.lexists(file_path):
         raise LedgerError(
             "project_exists",
             "{} already exists".format(file_path),
@@ -186,6 +292,13 @@ def init_project(
         if not _is_relative_setting(pattern):
             raise ValueError("expect[{}] must be a relative glob without '..'".format(index))
     project = Project(chosen_key, new_project_id(), site, chosen_root, chosen_expect, root)
+    _create_project_file(project)
+    return project
+
+
+def _create_project_file(project: Project) -> None:
+    file_path = project.root / PROJECT_FILENAME
+    file_path.parent.mkdir(exist_ok=True)
     try:
         with file_path.open("x", encoding="utf-8", newline="\n") as stream:
             stream.write(_render_project(project))
@@ -195,13 +308,38 @@ def init_project(
             "{} already exists".format(file_path),
             file=str(file_path),
         ) from None
-    return project
+
+
+def migrate_project(project: Project) -> None:
+    """Write an existing legacy project in the current format."""
+    file_path = project.root / PROJECT_FILENAME
+    ensure_directory(file_path.parent)
+    try:
+        atomic_text(file_path, _render_project(project), replace=False)
+    except FileExistsError:
+        raise LedgerError("project_exists", f"{file_path} already exists", file=str(file_path)) from None
 
 
 def rewrite_project_key(project: Project, key: str) -> Project:
     """Atomically rewrite the project file with the new key and existing ID and defaults."""
-    updated = replace(project, key=validate_project_key(key))
-    path = (project.root / PROJECT_FILENAME).resolve()
+    return _rewrite_project(replace(project, key=validate_project_key(key)))
+
+
+def rewrite_project_binding(project: Project, binding: LedgerBinding | None) -> Project:
+    """Write the binding, preserving the project's ID and defaults."""
+    if project.ledger == binding:
+        return project
+    if find_project(project.root) != project:
+        raise LedgerError("project_file_invalid", "the project file changed while updating its ledger")
+    return _rewrite_project(replace(project, ledger=binding))
+
+
+def _rewrite_project(updated: Project) -> Project:
+    source = project_file(updated.root)
+    if source.name == LEGACY_PROJECT_FILENAME:
+        migrate_project(updated)
+        return updated
+    path = source.resolve()
     descriptor, temporary_name = tempfile.mkstemp(prefix=".rrun-project-", dir=path.parent)
     temporary = Path(temporary_name)
     try:
@@ -226,9 +364,9 @@ def find_project(start: Any) -> Project:
     location = Path(start).resolve()
     current = location if location.is_dir() else location.parent
     while True:
-        project_file = current / PROJECT_FILENAME
-        if project_file.is_file():
-            return read_project(project_file)
+        candidate = project_file(current)
+        if os.path.lexists(candidate):
+            return read_project(candidate)
         if os.path.lexists(str(current / ".git")):
             raise LedgerError(
                 "project_not_found",
@@ -245,6 +383,16 @@ def find_project(start: Any) -> Project:
         current = parent
 
 
+def current_project() -> Project | None:
+    """Find the working directory's project, preserving errors in a found file."""
+    try:
+        return find_project(Path.cwd())
+    except LedgerError as exc:
+        if exc.code != "project_not_found":
+            raise
+        return None
+
+
 def expand_run_handle(handle: str) -> str:
     """Scope a dot-prefixed handle to the working directory's project."""
     if handle.startswith("./"):
@@ -254,9 +402,73 @@ def expand_run_handle(handle: str) -> str:
 
 def repository_root(start: Any = ".") -> Path:
     """Return Git's top-level directory for a starting path."""
+    return Path(os.fsdecode(_git_path_output(start, "rev-parse", "--show-toplevel").removesuffix(b"\n")))
+
+
+def main_checkout_root(start: Any) -> Path:
+    """Return the repository's main checkout, including from a linked worktree."""
+    main = Path(start).resolve()
+    if not (main / ".git").is_dir():
+        output = _git_path_output(main, "worktree", "list", "--porcelain", "-z")
+        first, _, attributes = output.partition(b"\0")
+        if not first.startswith(b"worktree ") or attributes.startswith(b"bare\0"):
+            raise ValueError("cannot find a main checkout for {}".format(start))
+        main = Path(os.fsdecode(first.removeprefix(b"worktree "))).resolve()
+        if not (main / ".git").exists():
+            # For an absorbed submodule Git lists its administrative directory. Its configured worktree is the checkout.
+            main = repository_root(main).resolve()
+    output = _git_path_output(main, "rev-parse", "--is-inside-work-tree", "--show-superproject-working-tree")
+    inside, _, parent = output.partition(b"\n")
+    if inside != b"true":
+        raise ValueError("cannot find a main checkout for {}".format(start))
+    if parent:
+        superproject = Path(os.fsdecode(parent.removesuffix(b"\n"))).resolve()
+        return main_checkout_root(superproject) / main.relative_to(superproject)
+    return main
+
+
+def project_ledger_root(project: Project) -> Path:
+    """Find the directory against which a project's ledger path is stored."""
+    try:
+        return main_checkout_root(project.root)
+    except ValueError as exc:
+        raise LedgerError("project_file_invalid", str(exc)) from exc
+
+
+def bound_ledger(project: Project | None, selector: str | None, state: Path) -> LedgerBinding | None:
+    """Match a tracked binding or an explicit selection of a remembered in-project ledger."""
+    if project is None or selector == "default":
+        return None
+    binding = project.ledger
+    if binding is None and selector is not None:
+        binding = remembered_binding(state, project)
+        if binding is None or binding.path is None:
+            return None
+    if binding is not None and selector in (None, binding.name, binding.directory_name):
+        return binding
+    return None
+
+
+def is_project_ledger_database(database: Path) -> bool:
+    """Recognize the store under the .rrun/ledgers directory of an in-project ledger."""
+    store = database.resolve().parent
+    project = store.parent.parent
+    return (
+        store.parent.name == "ledgers"
+        and project.name == ".rrun"
+        and ((project / "project.toml").is_file() or (store / ".gitignore").is_file())
+    )
+
+
+def ignore_ledger_directory(root: Path) -> None:
+    """Keep local store files out of Git across changes to tracked files."""
+    atomic_text(root / ".gitignore", "*\n")
+
+
+def _git_path_output(start: Any, *args: str) -> bytes:
     try:
         result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+            ["git", *args],
             cwd=str(start),
             capture_output=True,
             check=False,
@@ -266,4 +478,4 @@ def repository_root(start: Any = ".") -> Path:
     if result.returncode != 0:
         stderr = os.fsdecode(result.stderr).strip()
         raise ValueError("cannot find repository root: {}".format(stderr))
-    return Path(os.fsdecode(result.stdout.removesuffix(b"\n")))
+    return result.stdout

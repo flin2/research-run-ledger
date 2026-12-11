@@ -131,7 +131,9 @@ def put(ctx: Any, args: dict[str, Any]) -> dict[str, object]:
     for target in ctx.config.backup_targets:
         if target.startswith("dir:"):
             try:
-                copy_dir_manifest(ctx.connection, ctx.manifest_dir, target, digest)
+                copy_dir_manifest(
+                    ctx.connection, ctx.manifest_dir, target, digest, base_target=ctx.config.backup_bases.get(target)
+                )
             except (OSError, ValueError):
                 ctx.connection.execute(
                     "UPDATE manifest_copies SET verified_at = NULL WHERE digest = ? "

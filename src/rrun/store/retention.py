@@ -77,10 +77,14 @@ def _delete_run(connection: sqlite3.Connection, run_id: str) -> None:
     connection.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
 
 
-def apply(connection: sqlite3.Connection, reply_days: int | None, now: datetime | None = None) -> dict:
+def apply(
+    connection: sqlite3.Connection, reply_days: int | None, now: datetime | None = None, *, before_write=None
+) -> dict:
     """Recheck candidates and remove eligible records atomically."""
     connection.execute("BEGIN IMMEDIATE")
     try:
+        if before_write is not None:
+            before_write(connection)
         connection.execute("PRAGMA defer_foreign_keys = ON")
         result = plan(connection, reply_days, now)
         for item in result["replies"]:

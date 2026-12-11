@@ -30,6 +30,7 @@ from rrun.store.schema import PROTOCOL_VERSION, format_time
 
 
 Handler = Callable[[Any, dict[str, Any]], dict[str, object]]
+WriteCheck = Callable[[sqlite3.Connection], None]
 
 
 @dataclass
@@ -161,9 +162,12 @@ def _apply_transaction(
     manifest_dir: Any,
     store_id: str,
     received_at: str,
+    before_write: WriteCheck | None,
 ) -> dict[str, object]:
     """Apply a validated write while its shared maintenance lock is held."""
     connection.execute("BEGIN IMMEDIATE")
+    if before_write is not None:
+        before_write(connection)
     operation = validated["op"]
     replay = validated.get("replay")
     window = latest_window(connection)
@@ -439,6 +443,7 @@ def apply_request(
     config: StoreConfig | None = None,
     manifest_dir: Any = None,
     store_id: str = "",
+    before_write: WriteCheck | None = None,
 ) -> dict[str, object]:
     """Apply one write atomically, storing applied and merit-rejected replies."""
     request_id, protocol, header_error = _request_header(request)
@@ -485,7 +490,12 @@ def apply_request(
             manifest_dir,
             store_id,
             received_at,
+            before_write,
         )
+    except LedgerError as exc:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        return reply_error(request_id, exc)
     except BaseException as exc:
         if connection.in_transaction:
             connection.execute("ROLLBACK")
@@ -504,6 +514,7 @@ def dispatch_request(
     config: StoreConfig | None = None,
     manifest_dir: Any = None,
     store_id: str = "",
+    before_write: WriteCheck | None = None,
 ) -> dict[str, object]:
     """Dispatch a read or write request using the frozen protocol envelope."""
     request_id, protocol, header_error = _request_header(request)
@@ -526,6 +537,7 @@ def dispatch_request(
             config=config,
             manifest_dir=manifest_dir,
             store_id=store_id,
+            before_write=before_write,
         )
 
     if operation.kind == "lease":
@@ -542,6 +554,8 @@ def dispatch_request(
                 if install_marker_path(directory).exists():
                     return _maintenance_error(request_id, "store installation needs to be resumed")
             connection.execute("BEGIN IMMEDIATE")
+            if before_write is not None:
+                before_write(connection)
             if (window := latest_window(connection)) is not None and window["closed_at"] is None:
                 connection.execute("ROLLBACK")
                 return _maintenance_error(request_id, "the store is replaying restored writes")

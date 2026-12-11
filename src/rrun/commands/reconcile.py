@@ -5,6 +5,7 @@
 import base64
 
 from rrun.commands.observe import _result
+from rrun.store.handover import HANDOVER_ERRORS
 
 
 def record_latest_seal(client, session, run_id, run_directory, timeout, holder):
@@ -155,6 +156,8 @@ def reconcile_sites(client, config, *, site=None, run_ids=None, bare_jobs=(), re
     from rrun.sites.tables import load_site_file
 
     flush = client.flush()
+    if flush.stopped_code in HANDOVER_ERRORS:
+        _result({"ok": False, "error": flush.stopped_error})
     flushed = sum(1 for disposition, _ in flush.results.values() if disposition == "applied")
     rows = _result(client.query("reconcile.runs", {"site": site}))["runs"]
     if run_ids is not None:
@@ -292,6 +295,8 @@ def reconcile_sites(client, config, *, site=None, run_ids=None, bare_jobs=(), re
                         )
             result["checked"] = True
         except Exception as exc:
+            if getattr(exc, "code", None) in HANDOVER_ERRORS:
+                raise
             result["reason"] = str(exc) or type(exc).__name__
             if getattr(exc, "code", None) == "reconcile_busy":
                 result["status"] = "busy"
@@ -300,6 +305,8 @@ def reconcile_sites(client, config, *, site=None, run_ids=None, bare_jobs=(), re
                 try:
                     _result(client.lease("observe.lock", {"site": site_key, "holder": holder, "action": "release"}))
                 except Exception as exc:
+                    if getattr(exc, "code", None) in HANDOVER_ERRORS:
+                        raise
                     result["checked"] = False
                     result["reason"] = "lease release failed: " + str(exc)
         return result
@@ -316,12 +323,20 @@ def reconcile_sites(client, config, *, site=None, run_ids=None, bare_jobs=(), re
 
 
 def reconcile(args):
-    from rrun.codes import LedgerError
-    from rrun.commands.admin import build_client
+    from rrun.commands.home_ops import run_on_ledgers
     from rrun.sites.config import load_ledger_config
 
     config = load_ledger_config()
-    client = build_client(args, config)
+    if getattr(args, "all_ledgers", False):
+        return run_on_ledgers(args, config, lambda ledger: _reconcile(args, config, ledger))
+    return _reconcile(args, config)
+
+
+def _reconcile(args, config, ledger=None):
+    from rrun.codes import LedgerError
+    from rrun.commands.admin import build_client
+
+    client = build_client(args, config) if ledger is None else build_client(args, config, ledger)
     result = reconcile_sites(client, config, site=args.site)
     result["scheduled_cleanup"] = _scheduled_cleanup(client, config, args.site)
     if result["spool_remaining"] or any(not value["checked"] for value in result["sites"].values()):
@@ -337,13 +352,16 @@ def _scheduled_cleanup(client, config, site):
     from rrun.codes import LedgerError
     from rrun.commands import clean
     from rrun.common.output import ToolError
-    from rrun.sites.config import store_config
+    from rrun.sites.config import resolve_ledger
     from rrun.store.schema import format_time, parse_time
 
     # Without a loaded configuration no kind enables scheduled cleanup.
-    if config is None or config.values["store"]["home"] != "local":
+    if config is None:
         return []
-    policies = store_config(config).kinds
+    ledger = getattr(client, "ledger", None) or resolve_ledger(config)
+    if ledger.home != "local":
+        return []
+    policies = ledger.store_config.kinds
     if not any(policy.auto_clean_after_days and policy.auto_clean_sites for policy in policies.values()):
         return []
     now = parse_time(format_time())
@@ -404,9 +422,12 @@ def add_commands(commands, options):
     """Register the reconcile command."""
     from rrun.common.output import render_result
 
-    parser = commands.add_parser("reconcile", epilog="rrun reconcile --site example-cluster")
+    parser = commands.add_parser(
+        "reconcile", epilog="rrun reconcile --site example-cluster\nrrun reconcile --all-ledgers"
+    )
     options(parser)
     parser.add_argument("--site")
+    parser.add_argument("--all-ledgers", action="store_true")
     parser.set_defaults(handler=reconcile, renderer=render_result)
 
 

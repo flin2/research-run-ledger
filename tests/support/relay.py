@@ -8,6 +8,16 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
+_CONFIG_PASSWORD = "standin config password"
+
+# Generated from the local [standin] config below with `rclone config encryption set` and _CONFIG_PASSWORD.
+# The stored config also works with rclone versions that predate that command.
+_ENCRYPTED_CONFIG = (
+    "# Encrypted rclone configuration File\n\n"
+    "RCLONE_ENCRYPT_V0:\n"
+    "dKS+616JNhL14zRQEtdzq6NzDOtYNHs7TG+z18X+DIjIYnEKfwJn7gQy7dfo6Jj369q4WKgZQnIAvHrfu5lUAWg2HrxFp4dsEzcjYSc=\n"
+)
+
 
 class StandInRelay:
     """A temporary local rclone remote, with optional config or crypt secrets."""
@@ -28,7 +38,7 @@ class StandInRelay:
         self.backing.mkdir(parents=True, exist_ok=True)
         self.crypt_backing.mkdir(parents=True, exist_ok=True)
         self._crypt_values: dict[str, str] = {}
-        self.password = "standin config password"
+        self.password = _CONFIG_PASSWORD
         self.crypt_password = "standin crypt password"
         self.crypt_password2 = "standin crypt salt"
         self.password_command = self.root / "config-password"
@@ -37,7 +47,6 @@ class StandInRelay:
 
         self._write_script(self.password_command, self.password)
         lines = ["[standin]", "type = local", "nounc = true"]
-        self.config.write_text("\n".join(lines) + "\n", encoding="utf-8")
         if variant == "crypt":
             self._write_script(self.crypt_password_command, self.crypt_password)
             self._write_script(self.crypt_password2_command, self.crypt_password2)
@@ -57,12 +66,8 @@ class StandInRelay:
                     "directory_name_encryption = true",
                 )
             )
-        self.config.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-        if variant == "encrypted":
-            result = self.rclone("config", "encryption", "set")
-            if result.returncode != 0:
-                raise RuntimeError(f"could not encrypt rclone config: {result.stderr.strip()}")
+        config_text = _ENCRYPTED_CONFIG if variant == "encrypted" else "\n".join(lines) + "\n"
+        self.config.write_text(config_text, encoding="utf-8")
 
     @property
     def remote(self) -> str:

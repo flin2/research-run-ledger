@@ -11,22 +11,24 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+from subprocess import Popen
 import sys
 import threading
 import time
 import uuid
 
 from rrun.client._files import atomic_json, ensure_directory, read_json_object
+from rrun.client.transport import SSHStoreTransport, SubprocessTransport
 from rrun.codes import LedgerError, to_tool_error
-from rrun.commands.admin import _result, build_client
+from rrun.commands.admin import build_client
 from rrun.commands.observe import observe_sites
+from rrun.commands.reads import action_run
 from rrun.commands.reconcile import reconcile_sites
 from rrun.common.config import state_dir
 from rrun.common.output import ToolError, exit_code, list_result, most_urgent, render_result
 from rrun.model.facts import OutputsFact, RetrievalFact, RunFacts
 from rrun.model.outcome import job_wait_verdict, summarize_outcomes, wait_verdict
-from rrun.sites.config import expanded_store_path, load_ledger_config
-from rrun.sites.project import expand_run_handle
+from rrun.sites.config import ResolvedLedger, ledger_backup, load_ledger_config, resolve_ledger, store_config
 
 
 def _now():
@@ -67,6 +69,13 @@ def _read(root, watch_id):
         raise ToolError("watch_not_found", "No such watch: " + watch_id, exit_class="usage") from exc
 
 
+def _shown(record, *, include_ledger=False):
+    result = {key: value for key, value in record.items() if key not in {"route", "ledger", "owner_active"}}
+    if include_ledger:
+        result["ledger"] = record.get("ledger", "default")
+    return result
+
+
 def _proc_token(pid):
     try:
         # The start tick protects against PID reuse; zombies are no longer waiters.
@@ -93,14 +102,14 @@ def _proc_token(pid):
 _STALE_FLOOR_SECONDS = 30.0
 
 
-def _alive(record):
-    if record.get("verdict") is not None:
+def _alive(record, *, check_heartbeat=True):
+    if record.get("verdict") is not None and (check_heartbeat or not record.get("owner_active")):
         return False
     pid = record.get("pid")
     if (
         not isinstance(pid, int)
         or pid <= 0
-        or _now() - record["heartbeat_time"] > max(3 * record["poll"], _STALE_FLOOR_SECONDS)
+        or (check_heartbeat and _now() - record["heartbeat_time"] > max(3 * record["poll"], _STALE_FLOOR_SECONDS))
     ):
         return False
     try:
@@ -113,16 +122,28 @@ def _alive(record):
     return token is None or _proc_token(pid) == token
 
 
-def _records(root):
+def _records(root, *, check_heartbeat=True):
     records = []
     for path in sorted(root.glob("*.json")):
         try:
             record = read_json_object(path)
-            record["alive"] = _alive(record)
+            record["alive"] = _alive(record, check_heartbeat=check_heartbeat)
             records.append(record)
         except (ValueError, OSError, KeyError):
             continue
     return records
+
+
+def active_project_waiters(store_id):
+    """Find this workstation's running waiters even when their heartbeat is stale."""
+    with _locked() as root:
+        return [
+            record["id"]
+            for record in _records(root, check_heartbeat=False)
+            if record["alive"]
+            and record.get("route", {}).get("in_project") is True
+            and record["route"].get("store_id") == store_id
+        ]
 
 
 def _duration(value):
@@ -133,7 +154,7 @@ def _duration(value):
 
 
 def _resolve(client, handle, project):
-    return _result(client.query("run.resolve", {"handle": expand_run_handle(handle), "project_id": project}))["run"]
+    return action_run(client, handle, project_id=project)["run"]
 
 
 def _facts(row):
@@ -272,6 +293,10 @@ def _owner(record, args, config, client):
                         if item["verdict"] is None:
                             item["verdict"] = "unreachable" if item.get("unreachable") else "deadline"
                 break
+            if record.get("embedded"):
+                current = _read(_root(), watch_id)
+                if current["verdict"] is not None:
+                    return current
             before = {item["id"]: item.get("unreachable") for item in last}
             last = _poll(client, config, record["request"], min(remaining, 120))
             observed_at = _stamp()
@@ -310,6 +335,11 @@ def _owner(record, args, config, client):
     finally:
         stop.set()
         thread.join()
+        if record.get("owner_active"):
+            with _locked() as root:
+                finished = _read(root, watch_id)
+                finished.pop("owner_active", None)
+                atomic_json(_path(root, watch_id), finished)
 
 
 def _return(record):
@@ -322,15 +352,55 @@ def _return(record):
     return result
 
 
-def wait(args, _deadline=None):
-    config = load_ledger_config()
-    client = build_client(args, config)
-    if args._watch:
-        with _locked() as root:
-            record = _read(root, args._watch)
-        if record["pid"] != os.getpid() or record.get("process_token") != _proc_token(os.getpid()):
-            raise ToolError("watch_busy", "Only the recorded waiter may own this watch", exit_class="refused")
+def _detached(args):
+    with _locked() as root:
+        record = _read(root, args._watch)
+    if record["pid"] != os.getpid() or record.get("process_token") != _proc_token(os.getpid()):
+        raise ToolError("watch_busy", "Only the recorded waiter may own this watch", exit_class="refused")
+    try:
+        config = load_ledger_config()
+        store = record["request"]["store"]
+        route = record.get("route", {})
+        name, store_id = record.get("ledger", "default"), route.get("store_id")
+        in_project = route.get("in_project", False)
+        backup = ledger_backup(config, f"{name}-{store_id}" if store_id is not None else None)
+        ledger = ResolvedLedger(
+            name,
+            store_id,
+            store["home"],
+            Path(store["path"]),
+            Path(route.get("state_dir", root.parent)),
+            backup,
+            store_config(config, backup, in_project=in_project),
+            "watch",
+            in_project=in_project,
+        )
+        transport = (
+            SubprocessTransport(
+                route["ssh_argv"],
+                timeout=route["ssh_timeout"],
+                home=ledger.home,
+                serve_flags=("--ledger", "--store-id") if store_id else (),
+            )
+            if "ssh_argv" in route
+            else None
+        )
+        client = build_client(args, config, ledger, transport=transport)
         return _return(_owner(record, args, config, client))
+    except BaseException as exc:
+        _end(record["id"], error=_error_fields(exc))
+        raise
+
+
+def wait(args, _deadline=None, *, config=None, client=None):
+    if args._watch:
+        return _detached(args)
+    if client is None:
+        config = load_ledger_config()
+        ledger = resolve_ledger(config, getattr(args, "ledger", None))
+        client = build_client(args, config, ledger)
+    else:
+        ledger = client.ledger
     if not args.items:
         raise ToolError("usage", "wait requires at least one run or SITE:JOBID", exit_class="usage")
     try:
@@ -345,12 +415,25 @@ def wait(args, _deadline=None):
             for item in args.items
         }
     )
-    home = config.values["store"]["home"]
-    store = {"home": home, "path": str(expanded_store_path(config))}
+    store = {"home": ledger.home, "path": str(ledger.path)}
     request = {"store": store, "items": items}
+    route = {"state_dir": str(ledger.state_dir.absolute())}
+    if ledger.expected_store_id is not None:
+        route["store_id"] = ledger.expected_store_id
+    if ledger.in_project:
+        route["in_project"] = True
+    if isinstance(client.transport, SSHStoreTransport):
+        route.update(ssh_argv=client.transport.argv, ssh_timeout=client.transport.timeout)
     deadline = _now() + duration if _deadline is None else _deadline
     with _locked() as root:
-        matches = [r for r in _records(root) if r["request"] == request and r["verdict"] is None]
+        matches = [
+            r
+            for r in _records(root)
+            if r["request"] == request
+            and r.get("ledger", "default") == ledger.name
+            and r.get("route", route) == route
+            and r["verdict"] is None
+        ]
         existing = next((r for r in matches if r["alive"]), None)
         if not existing:
             for stale in matches:
@@ -386,7 +469,9 @@ def wait(args, _deadline=None):
             record = {
                 "schema": 1,
                 "id": watch_id,
+                "ledger": ledger.name,
                 "request": request,
+                "route": route,
                 "pid": os.getpid(),
                 "process_token": _proc_token(os.getpid()),
                 "started_at": _stamp(),
@@ -400,15 +485,21 @@ def wait(args, _deadline=None):
             }
             if getattr(args, "_embedded", False) and not args.detach:
                 record["embedded"] = True
+                if ledger.in_project:
+                    record["owner_active"] = True
             if args.detach:
-                log = (root / (watch_id + ".log")).open("ab")
                 command = [sys.executable, "-m", "rrun", "wait", "--_watch", watch_id]
                 if args.actor:
                     command.extend(["--actor", args.actor])
-                process = subprocess.Popen(
-                    command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True
-                )
-                log.close()
+                with (root / (watch_id + ".log")).open("ab") as log:
+                    process = Popen(
+                        command,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=log,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
                 record["pid"] = process.pid
                 record["process_token"] = _proc_token(process.pid)
             atomic_json(_path(root, watch_id), record)
@@ -422,10 +513,10 @@ def wait(args, _deadline=None):
                 if record["verdict"] == _ENDED or (
                     record["verdict"] in {"deadline", "unreachable", "stopped"} and _now() < deadline
                 ):
-                    return wait(args, deadline)
+                    return wait(args, deadline, config=config, client=client)
                 return _return(record)
             if not _alive(record):
-                return wait(args, deadline)
+                return wait(args, deadline, config=config, client=client)
             if _now() >= deadline:
                 items = [
                     {**item, "verdict": item["verdict"] or ("deadline" if item.get("reachable") else "unreachable")}
@@ -441,20 +532,20 @@ def wait(args, _deadline=None):
             time.sleep(min(0.1, max(0, deadline - _now())))
     record = _owner(record, args, config, client)
     if record["verdict"] == _ENDED:
-        return wait(args, deadline)
+        return wait(args, deadline, config=config, client=client)
     return _return(record)
 
 
 def watch_ls(args):
     with _locked() as root:
-        return list_result(_records(root), None)
+        return list_result([_shown(record, include_ledger=True) for record in _records(root)], None)
 
 
 def watch_show(args):
     with _locked() as root:
         record = _read(root, args.id)
         record["alive"] = _alive(record)
-        return record
+        return _shown(record, include_ledger=True)
 
 
 def watch_stop(args):
@@ -466,17 +557,17 @@ def watch_stop(args):
                 record.update(verdict="stopped", exit_code=143, heartbeat_time=_now())
                 atomic_json(_path(root, args.id), record)
             record["alive"] = False
-            return record
+            return _shown(record)
         owns_process = record.get("verdict") is None and token is not None and _proc_token(record["pid"]) == token
         if owns_process:
             try:
                 os.kill(record["pid"], signal.SIGTERM)
             except ProcessLookupError:
-                return {**record, "alive": False}
+                return _shown({**record, "alive": False})
             record.update(verdict="stopped", exit_code=143, heartbeat_time=_now())
             atomic_json(_path(root, args.id), record)
         record["alive"] = False
-        return record
+        return _shown(record)
 
 
 def add_commands(subparsers, options):

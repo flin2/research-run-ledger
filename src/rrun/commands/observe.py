@@ -12,6 +12,7 @@ from time import monotonic
 import uuid
 
 from rrun.codes import LedgerError
+from rrun.store.handover import HANDOVER_ERRORS
 from rrun.common.session import endpoint_modules, open_site_session
 from rrun.drivers.base import load_driver
 from rrun.sites.tables import load_site_file
@@ -177,6 +178,8 @@ def _run_site(client, config, site_key, requested, bare, now, timeout, *, holder
         bare_snapshot = snap if bare_observation is observation else _snapshot(bare_observation, [])
         result["bare"] = {name: _bare_executions(bare_snapshot, name) for name in bare}
     except Exception as exc:
+        if getattr(exc, "code", None) in HANDOVER_ERRORS:
+            raise
         result.update(
             status="busy" if isinstance(exc, LedgerError) and exc.code == "reconcile_busy" else "failed",
             reason=str(exc),
@@ -191,12 +194,16 @@ def _run_site(client, config, site_key, requested, bare, now, timeout, *, holder
             try:
                 _result(client.write("observe.apply", {"site": site_key, "holder": holder, "observation": failure}))
             except Exception as storage_error:
+                if getattr(storage_error, "code", None) in HANDOVER_ERRORS:
+                    raise
                 result["record_error"] = str(storage_error)
     finally:
         if locked and own_lease:
             try:
                 _result(client.lease("observe.lock", {"site": site_key, "holder": holder, "action": "release"}))
             except Exception as exc:
+                if getattr(exc, "code", None) in HANDOVER_ERRORS:
+                    raise
                 result["release_error"] = str(exc)
     return result
 

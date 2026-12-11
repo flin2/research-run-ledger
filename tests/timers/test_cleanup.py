@@ -107,7 +107,13 @@ def test_policy_filters_kinds_and_pages(monkeypatch):
 
     config = SimpleNamespace(values={"store": {"home": "local"}})
     policy = SimpleNamespace(auto_clean_after_days=1, auto_clean_sites=("site-a",))
-    monkeypatch.setattr(config_module, "store_config", lambda _: SimpleNamespace(kinds={"validation": policy}))
+    monkeypatch.setattr(
+        config_module,
+        "resolve_ledger",
+        lambda config: SimpleNamespace(
+            home=config.values["store"]["home"], store_config=SimpleNamespace(kinds={"validation": policy})
+        ),
+    )
     calls = []
 
     def apply(client, config, args, handle, row, *, scheduled):
@@ -165,7 +171,13 @@ def test_attestation_site_does_not_resume_reserved_cleanup(monkeypatch):
 
     config = SimpleNamespace(values={"store": {"home": "local"}})
     policy = SimpleNamespace(auto_clean_after_days=1, auto_clean_sites=("site-a",))
-    monkeypatch.setattr(config_module, "store_config", lambda _: SimpleNamespace(kinds={"validation": policy}))
+    monkeypatch.setattr(
+        config_module,
+        "resolve_ledger",
+        lambda config: SimpleNamespace(
+            home=config.values["store"]["home"], store_config=SimpleNamespace(kinds={"validation": policy})
+        ),
+    )
     monkeypatch.setattr(
         clean.inspect,
         "_site",

@@ -94,15 +94,15 @@ def test_torque_predecessor_kind(mode, array, expected):
 @pytest.mark.parametrize(
     "name,expected", [("compose", "r1a2b3c-compose"), ("a_very-long-name", "r1a2b3c-a_very-"), ("x", "r1a2b3c-x")]
 )
-def test_torque_name_variables_and_streams(name, expected):
+@pytest.mark.parametrize("suffix", ["1a2b3c", "1a2b3c4d5e6f"])
+def test_torque_name_variables_and_streams(name, expected, suffix):
     job = {"name": name, "after": {}, "resources": {}}
-    argv = torque.render_submit(job, run_id="proj/20261206T0000Z-1a2b3c", run_dir="/runs/x", script="/runs/x/job")[
-        "argv"
-    ]
+    run_id = "proj/20261206T0000Z-" + suffix
+    argv = torque.render_submit(job, run_id=run_id, run_dir="/runs/x", script="/runs/x/job")["argv"]
     ident = argv[argv.index("-N") + 1]
     assert ident == expected
     assert len(ident) <= 15 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", ident)
-    assert argv[argv.index("-v") + 1] == f"RRUN_RUN_ID=proj/20261206T0000Z-1a2b3c,RRUN_JOB={name}"
+    assert argv[argv.index("-v") + 1] == f"RRUN_RUN_ID={run_id},RRUN_JOB={name}"
     assert argv[argv.index("-o") + 1] == argv[argv.index("-e") + 1] == "/runs/x/state/"
     dry = torque.render_submit(job, run_id="{run_id}", run_dir="{run_dir}", script="job")["argv"]
     dry_name = dry[dry.index("-N") + 1]

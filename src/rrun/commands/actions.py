@@ -12,12 +12,12 @@ from rrun.commands import inspect, observe
 from rrun.common.output import ToolError, render_result, stamp_observed, write_event
 from rrun.endpoint.actions import EXEC_CHUNK, EXEC_HEADER
 from rrun.commands.admin import _result, build_client
-from rrun.sites.project import expand_run_handle
+from rrun.commands.reads import action_run
 
 
 def action(args):
     client = build_client(args)
-    run = _result(client.query("run.resolve", {"handle": expand_run_handle(args.run), "project_id": None}))["run"]
+    run = action_run(client, args.run)["run"]
     op = args.action
     values = {"run_id": run["run_id"]}
     if op == "note":

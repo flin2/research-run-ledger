@@ -20,6 +20,7 @@ import rrun.endpoint as endpoint
 from rrun.codes import LedgerError
 from rrun.commands import observe
 from rrun.commands.admin import _result, build_client
+from rrun.commands.reads import action_run
 from rrun.common.output import ToolError, list_result, render_result, stamp_observed, write_event
 from rrun.common.session import endpoint_modules, open_site_session
 from rrun.common.sites import ABSENT
@@ -27,7 +28,6 @@ from rrun.drivers.base import load_driver
 from rrun.endpoint.reconcile import SACCT_USAGE_FIELDS
 from rrun.model.outcome import PatternError, match_pattern, validate_pattern
 from rrun.sites.config import load_ledger_config
-from rrun.sites.project import expand_run_handle
 from rrun.sites.tables import list_site_files, load_site_file, parse_resolver_output
 from rrun.store.queries import observation_job_key
 from rrun.store.schema import format_time
@@ -70,7 +70,7 @@ def _context(args):
 
 
 def _run(client, handle):
-    return _result(client.query("run.resolve", {"handle": expand_run_handle(handle), "project_id": None}))
+    return action_run(client, handle)
 
 
 def _root(run):

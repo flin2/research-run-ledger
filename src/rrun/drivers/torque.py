@@ -121,7 +121,8 @@ def render_submit(job, *, run_id, run_dir, script):
     if run_id == "{run_id}":
         suffix = "RRUNID"
     else:
-        match = re.fullmatch(r"[0-9]{8}T[0-9]{4}Z-([0-9a-f]{6})", run_id.rsplit("/", 1)[-1])
+        pattern = r"[0-9]{8}T[0-9]{4}Z-([0-9a-f]{6})(?:[0-9a-f]{6})?"
+        match = re.fullmatch(pattern, run_id.rsplit("/", 1)[-1])
         if match is None:
             raise ValueError("run ID must end in a canonical run name")
         suffix = match.group(1)

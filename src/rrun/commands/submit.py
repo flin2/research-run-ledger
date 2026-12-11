@@ -269,7 +269,64 @@ def _places(site):
     return {"status": "configured", "root": storage["root"], "scratch": storage["scratch"]}
 
 
-def plan(args):
+def _ledger_run_root(root, ledger):
+    """Place project-ledger runs below the site's base root."""
+    import posixpath
+
+    from rrun.sites.project import LedgerBinding
+
+    if ledger.expected_store_id is None:
+        return root
+    binding = LedgerBinding(ledger.name, ledger.expected_store_id)
+    return posixpath.join(root, "_ledgers", binding.directory_name)
+
+
+def _new_submission_client(args, config, project):
+    from rrun.commands import admin
+    from rrun.commands.reads import _ledger_query
+    from rrun.sites.config import resolve_ledger
+    from rrun.sites.project import remembered_binding
+
+    selector = getattr(args, "ledger", None)
+    valid = ("default",) if project.ledger is None else (project.ledger.name, project.ledger.directory_name)
+    if project.ledger is None and selector != "default":
+        remembered = remembered_binding(config.state_dir, project)
+        if remembered is not None:
+            fix = (
+                f"pass --ledger {remembered.name} to submit to the remembered ledger, pass --ledger default "
+                "to use the default ledger, or run rrun ledger unbind if the project has been unbound elsewhere"
+            )
+            if selector not in (remembered.name, remembered.directory_name):
+                raise LedgerError(
+                    "project_bound", f"this checkout predates binding to {remembered.directory_name}", fix=fix
+                )
+            ledger = resolve_ledger(config, project=project, binding=remembered)
+            try:
+                query = _ledger_query(config, ledger, admin.actor(args.actor), existing_only=True)
+                registration = query("project.get", {"project_id": project.id})
+            except LedgerError as exc:
+                if exc.code != "project_not_found":
+                    raise
+                raise LedgerError(
+                    "project_bound", f"ledger {remembered.directory_name} does not hold this project", fix=fix
+                )
+            if registration["key"] != project.key:
+                raise LedgerError(
+                    "project_bound",
+                    f"ledger {remembered.directory_name} registered this project under key {registration['key']!r}",
+                    fix=fix,
+                )
+            return admin.build_client(args, config, ledger)
+    if selector is not None and selector not in valid:
+        raise LedgerError(
+            "project_bound",
+            f"a new run of this project uses ledger {valid[0]!r}; the flag selects {selector!r}",
+            fix=f"submit without --ledger or pass --ledger {valid[0]}",
+        )
+    return admin.build_client(args, config, resolve_ledger(config, selector, project=project))
+
+
+def plan(args, *, submission_client=None, submission_project=None):
     """Resolve and check a plan; do not open a destination site session."""
     import importlib
     from pathlib import Path
@@ -292,7 +349,7 @@ def plan(args):
         raise LedgerError("transfer_takeover_invalid", "--takeover requires --resume")
     if not args.spec:
         raise LedgerError("spec_invalid", "submit --dry-run requires a spec file")
-    project = find_project(Path.cwd())
+    project = submission_project if submission_project is not None else find_project(Path.cwd())
     raw = _read_spec(args.spec, project)
     defaults = {"site": project.site, "expect": list(project.expect)}
     override = _overrides(args)
@@ -311,8 +368,18 @@ def plan(args):
         raise LedgerError(
             "driver_capability_missing", f"driver {driver_class.name!r} does not supply submission rendering"
         )
-    policy = kind_policy(admin.build_client(args, config), spec)
-    roots = [] if places["status"] == "unresolved" else [places["root"], *places["scratch"].values()]
+    if submission_client is None:
+        client = _new_submission_client(args, config, project)
+    else:
+        client = submission_client
+        home = client.ledger.home
+        upgrade_target = "this machine" if home == "local" else f"the store's home machine ({home})"
+        client.require_operation_version("run.register", 2, upgrade_target=upgrade_target)
+    policy = kind_policy(client, spec)
+    roots = []
+    if places["status"] == "configured":
+        places["root"] = _ledger_run_root(places["root"], client.ledger)
+        roots = [places["root"], *places["scratch"].values()]
     with tempfile.TemporaryDirectory(prefix="rrun-submit-") as temporary:
         snapshot = build_snapshot(project.root, spec["with"], temporary)
         findings = payload_checks(
@@ -484,10 +551,9 @@ def _get_run(client, handle):
     return _result(client.query("run.submission", {"handle": expand_run_handle(handle), "project_id": None}))
 
 
-def _registration(args, client, config, site, planned):
+def _registration(client, site, planned, project):
     import tempfile
     from datetime import datetime, timezone
-    from pathlib import Path
     import secrets
 
     from rrun.commands.admin import _result
@@ -497,7 +563,6 @@ def _registration(args, client, config, site, planned):
     from rrun.mover.snapshot import build_snapshot
     from rrun.sites.project import find_project
 
-    project = find_project(Path.cwd())
     spec = planned["spec"]
     driver = planned["driver"]
     jobs, _ = _job_plan(spec, site.tables["seal"]["job"], driver)
@@ -506,6 +571,8 @@ def _registration(args, client, config, site, planned):
         snapshot = build_snapshot(project.root, spec["with"], temporary)
         if snapshot.digest != planned["snapshot"]["digest"]:
             raise LedgerError("snapshot_changed", "snapshot changed after the submission plan was checked")
+        if find_project(project.root) != project:
+            raise LedgerError("snapshot_changed", "the project file changed after the submission ledger was selected")
         _result(client.upload_manifest(manifest.encode_manifest(snapshot.manifest), role="snapshot"))
         token = secrets.token_hex(16)
         fields = {
@@ -548,6 +615,7 @@ def _stage(client, site, session, resolved, spec):
         "resolver": None if storage["resolver"] is ABSENT else storage["resolver"],
     }
     places = session.request("resolve_storage", options)
+    root = _ledger_run_root(places["root"], client.ledger)
     scratch = spec.get("scratch")
     if scratch is None:
         scratch = (
@@ -559,14 +627,25 @@ def _stage(client, site, session, resolved, spec):
         )
     if scratch is not None and scratch not in places["scratch"]:
         raise LedgerError("spec_invalid", "scratch place is not in the site's resolved places")
-    source = _get_run(client, spec["resume_from"])["run"]["run_id"] if spec.get("resume_from") else None
+    source = None
+    if (handle := spec.get("resume_from")) is not None:
+        try:
+            source = _get_run(client, handle)["run"]["run_id"]
+        except LedgerError as exc:
+            if exc.code != "run_not_found":
+                raise
+            raise LedgerError(
+                "checkpoint_unavailable",
+                f"checkpoint source {handle!r} is unavailable in ledger {client.ledger.name!r}",
+                handle=handle,
+            ) from exc
     project, runname = run["run_id"].split("/")
     fields = {
         "run_id": run["run_id"],
         "account": session.hello["user"],
         "host_seen": session.hello["host"],
-        "run_root": places["root"],
-        "run_directory": run_path(places["root"], project, runname),
+        "run_root": root,
+        "run_directory": run_path(root, project, runname),
         "scratch_place": scratch,
         "storage_places": places["scratch"],
         "checkpoint_run_id": source,
@@ -936,7 +1015,12 @@ def _receipts(run_id, driver, intent, reply):
     ]
 
 
-def _report_result(run, jobs, receipts, allocations, reused, snapshot, observed_at, watch=None):
+def _report_result(run, jobs, receipts, allocations, reused, snapshot, observed_at, watch, ledger):
+    command = "rrun"
+    if ledger.expected_store_id is not None:
+        command += f" --ledger {ledger.name}-{ledger.expected_store_id}"
+    elif ledger.source == "flag":
+        command += " --ledger default"
     return {
         "run_id": run["run_id"],
         "observed_at": observed_at,
@@ -956,7 +1040,7 @@ def _report_result(run, jobs, receipts, allocations, reused, snapshot, observed_
             None,
         ),
         "watch_id": watch,
-        "wait_command": "rrun wait " + run["run_id"],
+        "wait_command": command + " wait " + run["run_id"],
     }
 
 
@@ -964,22 +1048,25 @@ def execute(args):
     """Execute a new plan or reconcile an existing run without duplicate jobs."""
     import argparse
     import fnmatch
+    from pathlib import Path
     import rrun.endpoint as endpoint
 
     from rrun.commands import admin
+    from rrun.commands.reads import action_run
     from rrun.common.checkpoints import checkpoint
     from rrun.common.output import ToolError
     from rrun.common.session import endpoint_modules, open_site_session
     from rrun.drivers.base import load_driver
     from rrun.sites.config import load_ledger_config
+    from rrun.sites.project import find_project
     from rrun.sites.tables import load_site_file
 
     config = load_ledger_config()
-    client = admin.build_client(args, config)
     takeover = getattr(args, "takeover", None)
     if takeover is not None and (not args.resume or not takeover.strip()):
         raise LedgerError("transfer_takeover_invalid", "--takeover requires --resume and a nonempty reason")
     if args.resume:
+        client = admin.build_client(args, config)
         if args.spec or any(
             getattr(args, key)
             for key in (
@@ -999,13 +1086,17 @@ def execute(args):
             )
         ):
             raise LedgerError("spec_invalid", "submit --resume takes only the run handle")
-        resolved = _get_run(client, args.resume)
+        resolved = action_run(client, args.resume, operation="run.submission", config=config)
     else:
+        if not args.spec:
+            raise LedgerError("spec_invalid", "submit requires a spec file")
+        project = find_project(Path.cwd())
+        client = _new_submission_client(args, config, project)
         plan_args = argparse.Namespace(**vars(args))
         plan_args.dry_run = True
-        planned = plan(plan_args)
+        planned = plan(plan_args, submission_client=client, submission_project=project)
         site = load_site_file(planned["site"], config=config)
-        resolved = _registration(args, client, config, site, planned)
+        resolved = _registration(client, site, planned, project)
     run = resolved["run"]
     spec, jobs = _frozen_jobs(resolved)
     if run["launch_state"] == "submitted":
@@ -1039,6 +1130,7 @@ def execute(args):
             resolved["submission"]["snapshot"],
             resolved["jobs"][0]["submitted_at"],
             None if prior is None else prior["watch_id"],
+            client.ledger,
         )
     if run["launch_state"] not in ("registered", "staged", "submit_unknown"):
         raise LedgerError("spec_invalid", "run cannot be resumed from its current launch state")
@@ -1102,7 +1194,7 @@ def execute(args):
                 detach=True,
                 actor=args.actor,
             )
-            watch = wait(watcher)["watch_id"]
+            watch = wait(watcher, config=config, client=client)["watch_id"]
         submission = admin._result(
             client.write("run.submitted", {"run_id": run["run_id"], "jobs": receipts, "watch_id": watch})
         )
@@ -1115,6 +1207,7 @@ def execute(args):
         resolved["submission"]["snapshot"],
         submission["observed_at"],
         watch,
+        client.ledger,
     )
     if cleanup_error is not None:
         raise ToolError(**cleanup_error, exit_class="incomplete", result=result)

@@ -141,7 +141,8 @@ def fetch(args):
     from rrun.mover import publication
     from rrun.mover.transfer import Transfer
     from rrun.sites.config import load_ledger_config
-    from rrun.sites.project import expand_run_handle, find_project
+    from rrun.commands.reads import action_run
+    from rrun.sites.project import find_project
     from rrun.sites.tables import load_site_file
 
     if args.only is None and args.rest is not None:
@@ -152,7 +153,7 @@ def fetch(args):
     project = find_project(Path.cwd())
     config = load_ledger_config()
     client = build_client(args, config)
-    resolved = _result(client.query("run.submission", {"handle": expand_run_handle(args.run), "project_id": None}))
+    resolved = action_run(client, args.run, operation="run.submission", config=config)
     run = resolved["run"]
     if project.id != run["project_id"]:
         raise LedgerError("fetch_wrong_project", "the working project does not match this run")

@@ -11,13 +11,12 @@ from rrun.cli import main
 from rrun.commands.report import _all_pages
 
 
-def test_pages_are_all_read(monkeypatch):
-    def query(args, operation, values):
+def test_pages_are_all_read():
+    def query(operation, values):
         assert operation == "run.events"
         return {"items": [values["cursor"] or "first"], "cursor": "next" if values["cursor"] is None else None}
 
-    monkeypatch.setattr("rrun.commands.report._query", query)
-    assert _all_pages(None, "run.events", "id") == ["first", "next"]
+    assert _all_pages(query, "run.events", "id") == ["first", "next"]
 
 
 def test_report_standin(prepared, capsys, monkeypatch, tool_env):  # noqa: F811

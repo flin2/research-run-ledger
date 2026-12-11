@@ -36,6 +36,7 @@ def snapshot_path(root, project, snapshot):
 
 
 def run_path(root, project, runname):
-    if not isinstance(runname, str) or re.fullmatch(r"[0-9]{8}T[0-9]{4}Z-[0-9a-f]{6}", runname) is None:
+    pattern = r"[0-9]{8}T[0-9]{4}Z-[0-9a-f]{6}(?:[0-9a-f]{6})?"
+    if not isinstance(runname, str) or re.fullmatch(pattern, runname) is None:
         raise ValueError("invalid run name")
     return os.path.join(project_path(root, project), "runs", runname)

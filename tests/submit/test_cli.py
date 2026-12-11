@@ -7,6 +7,7 @@ import subprocess
 import pytest
 
 from rrun.cli import main
+from rrun.client import InProcessTransport
 from support.sites import write_config, write_site
 
 
@@ -68,6 +69,42 @@ def test_dry_run_no_site_session_and_no_registration(project, monkeypatch, capsy
     assert result["spec_text"] == json.dumps(result["spec"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     with sqlite3.connect(project.parent / "store/store.sqlite3") as conn:
         assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
+
+
+def test_submit_without_spec_leaves_store_absent(project, capsys):
+    store = project.parent / "store"
+    assert not store.exists()
+    status, output = invoke(capsys)
+    assert status == 2, output
+    assert output["error"]["code"] == "spec_invalid"
+    assert not store.exists()
+
+
+def test_fresh_submit_checks_store_version_before_building_snapshot(project, monkeypatch, capsys):
+    from rrun.mover import snapshot
+
+    original_send = InProcessTransport.send
+    operations = []
+
+    def send(self, request):
+        operations.append(request["op"])
+        reply = original_send(self, request)
+        if request["op"] == "store.hello":
+            for entry in reply["result"]["operations"]:
+                if entry["name"] == "run.register":
+                    entry["version"] = 1
+        return reply
+
+    def unexpected_snapshot(*args, **kwargs):
+        pytest.fail("submission built a snapshot before checking store capabilities")
+
+    monkeypatch.setattr(InProcessTransport, "send", send)
+    monkeypatch.setattr(snapshot, "build_snapshot", unexpected_snapshot)
+    status, output = invoke(capsys, "submit.toml")
+    assert status == 3, output
+    assert output["error"]["code"] == "store_too_old"
+    assert output["error"]["fix"] == "upgrade rrun on this machine"
+    assert operations == ["store.hello"]
 
 
 def test_kind_required(project, capsys):

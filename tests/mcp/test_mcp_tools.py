@@ -22,12 +22,31 @@ def test_reads(monkeypatch, name, handler, arguments):
 
     def fake(args):
         print("discarded")
-        return {"actor": args.actor, "jobs": getattr(args, "jobs", None)}
+        return {"actor": args.actor, "jobs": getattr(args, "jobs", None), "ledger": args.ledger}
 
     monkeypatch.setattr(wait if name == "get_watch" else reads, handler, fake)
-    value = tools.call(name, arguments, ("client", "1"))["structuredContent"]
+    value = tools.call(name, {**arguments, "ledger": "winter-runs"}, ("client", "1"))["structuredContent"]
+    assert value["ledger"] == "winter-runs"
     assert value["actor"] == "tool=client"
     assert value["jobs"] == (name == "list_jobs" if name in ("get_run", "list_jobs") else None)
+
+
+def test_server_ledger_falls_back_for_each_tool_call(monkeypatch, capsys):
+    import io
+    import json
+    import sys
+
+    from rrun.cli import main
+
+    calls = [
+        {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "list_runs", "arguments": args}}
+        for i, args in enumerate(({}, {"ledger": "default"}, {}))
+    ]
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n".join(map(json.dumps, calls))))
+    monkeypatch.setattr(reads, "ls", lambda args: {"ledger": args.ledger})
+    assert main(["--ledger", "weekly", "mcp"]) == 0
+    replies = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["result"]["structuredContent"]["ledger"] for r in replies] == ["weekly", "default", "weekly"]
 
 
 def test_actor_stable_across_client_versions(monkeypatch):
@@ -81,7 +100,8 @@ def test_actions(monkeypatch, name, arguments):
         return value
 
     monkeypatch.setattr(cli, "_parser", parser)
-    result = tools.call(name, arguments, None)["structuredContent"]["values"]
+    result = tools.call(name, {**arguments, "ledger": "winter-runs"}, None)["structuredContent"]["values"]
+    assert result["ledger"] == "winter-runs"
     assert result["command"] == tools.TOOLS[name][0]
     for key, value in arguments.items():
         if key != "timeout":
@@ -93,7 +113,12 @@ def test_actions(monkeypatch, name, arguments):
 def test_names_and_schemas_exclude_unsafe_surfaces():
     import json
 
-    text = json.dumps(tools.definitions()).lower()
+    definitions = tools.definitions()
+    for definition in definitions:
+        schema = definition["inputSchema"]
+        assert schema["properties"]["ledger"] == {"type": "string"}
+        assert "ledger" not in schema.get("required", [])
+    text = json.dumps(definitions).lower()
     assert all(word not in text for word in ("exec", "shell", "credential"))
     assert {
         tool["name"] for tool in tools.definitions() if tool.get("annotations", {}).get("readOnlyHint")

@@ -61,7 +61,7 @@ def definitions():
         actions = {action.dest: action for action in parser._actions}
         properties = {}
         required = []
-        for field in fields.split():
+        for field in ["ledger", *fields.split()]:
             if field == "timeout":
                 properties[field] = {"type": "number", "exclusiveMinimum": 0}
                 required.append(field)
@@ -131,7 +131,7 @@ def _silence_stdout():
         os.close(saved)
 
 
-def call(name, arguments, client):
+def call(name, arguments, client, ledger=None):
     from rrun.cli import _parser
 
     if not isinstance(name, str) or name not in TOOLS or not isinstance(arguments, dict):
@@ -144,11 +144,13 @@ def call(name, arguments, client):
         or any(not _valid(value, properties[key]) for key, value in arguments.items())
     ):
         raise ValueError("Invalid tool arguments")
+    if ledger is not None:
+        arguments = {"ledger": ledger, **arguments}
     command, fixed, fields = TOOLS[name]
     subparser = _parser_for(command)
     actions = {action.dest: action for action in subparser._actions}
     argv = command.split() + list(fixed)
-    for field in fields.split():
+    for field in ["ledger", *fields.split()]:
         if field not in arguments:
             continue
         if field == "timeout":

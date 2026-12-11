@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Administrative commands and client construction."""
 
+from contextlib import closing
+import fcntl
 from pathlib import Path
+import sqlite3
 import sys
 import tomllib
 from dataclasses import asdict
@@ -10,16 +13,40 @@ from typing import Any
 
 from rrun.client._files import atomic_json, ensure_directory, fsync_directory, read_json_object
 from rrun.client.client import Client, _raise_reply_error
+from rrun.client.machine import client_identity, host_identity
 from rrun.client.replay import replay
-from rrun.client.transport import InProcessTransport, SSHStoreTransport
+from rrun.client.transport import InProcessTransport
 from rrun.codes import LedgerError
 from rrun.common.actor import current_actor
-from rrun.common.config import effective_alias, state_dir
+from rrun.common.config import effective_alias
 from rrun.common.output import ToolError, list_result
 from rrun.common.sites import ABSENT, json_safe
-from rrun.sites.config import effective_settings, expanded_store_path, load_ledger_config, store_config
-from rrun.sites.project import find_project, init_project, read_project, repository_root, rewrite_project_key
+from rrun.model.ids import is_store_id
+from rrun.sites.config import (
+    ResolvedLedger,
+    effective_settings,
+    load_ledger_config,
+    remote_store_transport,
+    resolve_ledger,
+)
+from rrun.sites.project import (
+    LEGACY_PROJECT_FILENAME,
+    LedgerBinding,
+    PROJECT_FILENAME,
+    current_project,
+    find_project,
+    init_project,
+    is_ledger_name,
+    migrate_project,
+    project_file,
+    read_project,
+    repository_root,
+    rewrite_project_key,
+)
 from rrun.sites.tables import list_site_files, load_site_file
+from rrun.store import open_ledger_database
+from rrun.store.handover import Handover, check_conflict
+from rrun.store.locks import FileLock, install_marker_path, maintenance_lock_path
 from rrun.store.schema import format_time
 from rrun.store.serve import serve_main
 
@@ -34,17 +61,30 @@ def actor(flag: str | None) -> dict[str, str]:
     }
 
 
-def build_client(args: Any, config: Any = None) -> Client:
-    config = load_ledger_config() if config is None else config
-    home = config.values["store"]["home"]
-    if home == "local":
-        transport = InProcessTransport(expanded_store_path(config), config=store_config(config))
-    else:
-        site = load_site_file(home, config=config)
-        transport = SSHStoreTransport(
-            effective_alias(site, config).value, login_shell=site.ssh["login_shell"], python=site.ssh["python"]
+def build_transport(config: Any, ledger: ResolvedLedger, *, existing_only: bool = False):
+    if ledger.home == "local":
+        return InProcessTransport(
+            ledger.path,
+            config=ledger.store_config,
+            expected_store_id=ledger.expected_store_id,
+            existing_only=existing_only,
+            handover=Handover(ledger.state_dir) if ledger.in_project else None,
         )
-    return Client(state_dir(), transport, actor(args.actor))
+    return remote_store_transport(config, ledger, existing_only=existing_only)
+
+
+def build_client(args: Any, config: Any = None, ledger: ResolvedLedger | None = None, *, transport=None) -> Client:
+    config = load_ledger_config() if config is None else config
+    if ledger is None:
+        ledger = resolve_ledger(config, getattr(args, "ledger", None))
+    if ledger.in_project:
+        check_conflict(ledger.path)
+    if ledger.home == "local" and ledger.expected_store_id is not None:
+        with closing(open_ledger_database(ledger.path / "store.sqlite3", ledger.expected_store_id, mode="ro")):
+            pass
+    if transport is None:
+        transport = build_transport(config, ledger)
+    return Client(ledger.state_dir, transport, actor(args.actor), ledger=ledger)
 
 
 def _result(reply: dict[str, Any], partial: Any = None) -> dict[str, Any]:
@@ -60,13 +100,35 @@ def _result(reply: dict[str, Any], partial: Any = None) -> dict[str, Any]:
 
 def serve(args: Any) -> None:
     config = load_ledger_config()
-    if config.values["store"]["home"] != "local":
-        raise LedgerError("store_not_local", "the store home is not local")
-    serve_main(sys.stdin, sys.stdout, expanded_store_path(config), config=store_config(config))
+    selector = getattr(args, "ledger", None)
+    store_id = getattr(args, "store_id", None)
+    recovery_project_id = getattr(args, "recover_project", None)
+    binding = None
+    if store_id is not None:
+        if not (selector == "default" or is_ledger_name(selector)) or not is_store_id(store_id):
+            raise ToolError("usage", "--store-id requires --ledger NAME and a valid store ID", exit_class="usage")
+        if selector != "default":
+            binding = LedgerBinding(selector, store_id)
+    if recovery_project_id is not None and (binding is None or not is_store_id(recovery_project_id)):
+        raise ToolError("usage", "a recovery project requires a managed ledger and valid IDs", exit_class="usage")
+    ledger = resolve_ledger(config, selector, use_project=False, require_local=True, binding=binding)
+    serve_main(
+        sys.stdin,
+        sys.stdout,
+        ledger.path,
+        config=ledger.store_config,
+        expected_store_id=store_id or ledger.expected_store_id,
+        existing_only=getattr(args, "existing_only", False),
+        managed=ledger.expected_store_id is not None,
+        recovery_project_id=recovery_project_id,
+    )
 
 
 def _project(project: Any) -> dict[str, Any]:
-    return {**asdict(project), "root": str(project.root), "expect": list(project.expect)}
+    result = {**asdict(project), "root": str(project.root), "expect": list(project.expect)}
+    if project.ledger is None:
+        del result["ledger"]
+    return result
 
 
 def project_init(args: Any) -> dict[str, Any]:
@@ -77,23 +139,34 @@ def project_init(args: Any) -> dict[str, Any]:
     except ValueError as exc:
         raise ToolError("usage", str(exc), exit_class="usage") from exc
     config = load_ledger_config()
-    client = build_client(args, config)
-    try:
+    file = project_file(root)
+    legacy = file.name == LEGACY_PROJECT_FILENAME
+    existing = read_project(file) if file.exists() or file.is_symlink() else None
+    binding = existing.ledger if existing else None
+    selector = getattr(args, "ledger", None)
+    allowed = (binding.name, binding.directory_name) if binding else ("default",)
+    if selector is not None and selector not in allowed:
+        raise ToolError("usage", f"project init uses ledger {allowed[-1]!r}", exit_class="usage")
+    ledger = resolve_ledger(config, project=existing, use_project=existing is not None)
+    client = build_client(args, config, ledger)
+    if existing is None:
         project = init_project(root, key=args.key, site=args.site)
-    except LedgerError as exc:
-        if exc.code != "project_exists":
-            raise
-        project = read_project(root)
+    else:
+        project = existing
         if args.key is not None and args.key != project.key:
             reply = client.query("project.get", {"project_id": project.id})
             if reply.get("ok"):
-                raise
+                raise LedgerError("project_exists", f"{file} already exists", file=str(file))
             try:
                 _result(reply)
             except LedgerError as lookup_error:
                 if lookup_error.code != "project_not_found":
                     raise
             project = rewrite_project_key(project, args.key)
+        elif legacy:
+            migrate_project(project)
+        if legacy:
+            print(f"Remove {LEGACY_PROJECT_FILENAME}; this project now uses {PROJECT_FILENAME}.", file=sys.stderr)
     result = {"project": _project(project), "registration": None}
     result["registration"] = _result(
         client.write("project.register", {"project_id": project.id, "key": project.key}), result
@@ -161,17 +234,13 @@ def site_show(args: Any) -> dict[str, Any]:
 
 def config_show(args: Any) -> dict[str, Any]:
     config = load_ledger_config()
-    try:
-        project = find_project(Path.cwd())
-    except LedgerError as exc:
-        if exc.code != "project_not_found":
-            raise
-        project = None
+    project = current_project()
+    ledger = resolve_ledger(config, getattr(args, "ledger", None), project=project, use_project=project is not None)
     site = load_site_file(args.site, config=config) if args.site else None
     layer = None
     if project is not None:
-        raw = tomllib.loads((project.root / "rrun-project.toml").read_text(encoding="utf-8"))
-        layer = {"project": raw["project"], "defaults": raw.get("defaults", {})}
+        raw = tomllib.loads(project_file(project.root).read_text(encoding="utf-8"))
+        layer = {key: raw[key] for key in ("project", "defaults", "ledger") if key in raw}
     values = effective_settings(config, site, project=layer)
     if project is not None:
         from rrun.common.config import Setting
@@ -182,7 +251,22 @@ def config_show(args: Any) -> dict[str, Any]:
     settings = [
         {"key": key, "value": json_safe(value.value), "source": value.source} for key, value in sorted(values.items())
     ]
-    return {"config_dir": str(config.config_dir), "state_dir": str(config.state_dir), "settings": settings}
+    location = {"path": str(ledger.path)}
+    if ledger.home != "local":
+        home_site = site if args.site == ledger.home else load_site_file(ledger.home, config=config)
+        location = {"path": None, "alias": effective_alias(home_site, config).value}
+    return {
+        "config_dir": str(config.config_dir),
+        "state_dir": str(ledger.state_dir),
+        "settings": settings,
+        "ledger": {
+            "name": ledger.name,
+            "id": ledger.expected_store_id,
+            "home": ledger.home,
+            **location,
+            "source": ledger.source,
+        },
+    }
 
 
 def store_stats(args: Any) -> dict[str, Any]:
@@ -219,6 +303,17 @@ def _resolve_registration(client: Client, entry: dict[str, Any], reason: str) ->
     source = client.state_dir / "register" / name
     destination = source.parent / "resolved" / name
     request = read_json_object(source)
+    if (
+        request.get("op") == "project.register"
+        and client.ledger.home != "local"
+        and client.ledger.expected_store_id is not None
+    ):
+        raise ToolError(
+            "usage",
+            "retry the managed ledger binding to resume its guarded registration",
+            exit_class="usage",
+            fix=f"rrun ledger init --store-id {client.ledger.expected_store_id}",
+        )
     try:
         resolved = read_json_object(destination)
     except FileNotFoundError:
@@ -256,12 +351,39 @@ def repair_spool(args: Any) -> dict[str, Any]:
     if not args.reason or not args.reason.strip():
         raise ToolError("usage", "--resolve requires a nonempty --reason", exit_class="usage")
     name = args.resolve
-    entry = next((item for item in _entries(client) if item["name"] == name), None)
-    if entry is None:
-        raise LedgerError("spool_entry_not_found", "no spool entry named {!r}".format(name))
-    if entry["kind"] == "register":
-        return _resolve_registration(client, entry, args.reason)
-    return {"name": name, "resolved": client.spool.resolve(name, args.reason, client.actor)}
+    with client.write_lock():
+        entry = next((item for item in _entries(client) if item["name"] == name), None)
+        if entry is None:
+            raise LedgerError("spool_entry_not_found", "no spool entry named {!r}".format(name))
+        if entry["kind"] == "register":
+            return _resolve_registration(client, entry, args.reason)
+        return {"name": name, "resolved": client.spool.resolve(name, args.reason, client.actor)}
+
+
+def repair_diverged(args):
+    if not args.accept or not args.reason or not args.reason.strip():
+        raise ToolError("usage", "repair diverged requires --accept and a nonempty --reason", exit_class="usage")
+    config = load_ledger_config()
+    ledger = resolve_ledger(config, getattr(args, "ledger", None))
+    if not ledger.in_project:
+        raise ToolError("usage", "repair diverged requires an in-project ledger", exit_class="usage")
+    handover = Handover(ledger.state_dir)
+    try:
+        with (
+            handover.locked(),
+            FileLock(maintenance_lock_path(ledger.path), fcntl.LOCK_EX, nonblocking=True, create_parent=False),
+        ):
+            if install_marker_path(ledger.path).exists():
+                raise LedgerError("maintenance", "store installation needs to be resumed")
+            check_conflict(ledger.path)
+            database = ledger.path / "store.sqlite3"
+            with closing(open_ledger_database(database, ledger.expected_store_id, mode="ro")) as connection:
+                connection.row_factory = sqlite3.Row
+                connection.execute("BEGIN")
+                local_id = client_identity(ledger.state_dir, host_identity())
+                return handover.accept(connection, local_id, args.reason.strip(), actor(args.actor))
+    except BlockingIOError as exc:
+        raise LedgerError("maintenance", "the store is in use") from exc
 
 
 def repair_replay(args: Any) -> dict[str, Any]:

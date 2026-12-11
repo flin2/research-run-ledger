@@ -37,6 +37,10 @@ def render_report(show, jobs, events):
             _value(title), _value(title), _value(show["headline"]), _value(show.get("headline_reason"))
         )
     ]
+    if "ledger" in show:
+        sections.append("<p>Ledger: {}</p>".format(_value(show["ledger"])))
+    for row in show.get("skipped", []):
+        sections.append("<p>Skipped ledger {}: {}</p>".format(_value(row["ledger"]), _value(row["message"])))
     sections.append(
         "<section><h2>Facts</h2>"
         + _table([{"fact": k, "value": v} for k, v in show["facts"].items()], [("fact", "Fact"), ("value", "Value")])

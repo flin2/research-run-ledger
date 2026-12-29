@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from gate.test_r2_loop import call, fetch, loop, shape, site
+from gate.test_r2_loop import call, fetch, loop, record_seal_end, shape, site
 from submit.test_integration import prepared  # noqa: F401
 from support.launcher import run_launched
 from support.sites import write_config
@@ -72,7 +72,7 @@ def test_follow_reconstructs_show(prepared, capsys, monkeypatch, tool_env):  # n
 
 
 def test_mcp_submit_to_clean_matches_show(prepared, capsys, monkeypatch, tool_env):  # noqa: F811
-    repo, _scheduler, base = prepared
+    repo, scheduler, base = prepared
     monkeypatch.setenv("RRUN_STANDIN_NODE", socket.gethostname())
     site(tool_env, base, "slurm")
     shape(repo)
@@ -114,10 +114,12 @@ def test_mcp_submit_to_clean_matches_show(prepared, capsys, monkeypatch, tool_en
                 "params": {"clientInfo": {"name": "test", "version": "1"}},
             }
         )
-        run = invoke("submit", {"spec": "submit.toml"})["run_id"]
+        submitted = invoke("submit", {"spec": "submit.toml"})
+        run = submitted["run_id"]
         assert invoke("wait", {"items": [run], "poll": 0.5, "timeout": 45})["verdict"] == "done"
         invoke("fetch", {"run": run})
         fetch(repo, run, "other-host", base / "off-store-state")
+        record_seal_end(scheduler, capsys, "slurm", submitted)
         assert invoke("clean", {"runs": [run]})["runs"][0]["cleaned"]
         actual = invoke("get_run", {"run": run})
         shown = call(capsys, 0, "show", run)["result"]

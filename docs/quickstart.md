@@ -54,6 +54,8 @@ rrun show ./hello
 
 Back up the store and seal manifest to the configured backup directory. Review the cleanup plan, then clean and check the record. `clean` checks that the jobs have stopped and that the current seal was retrieved and has a qualifying off-disk manifest copy. The retrieved files stay in the project. `show` displays `cleaned` as the site data state.
 
+The job that seals the outputs can still be ending when `wait` returns. If `clean` then refuses with `writer-stopped evidence is incomplete`, run `rrun reconcile` and repeat the command.
+
 ```bash
 rrun backup create
 rrun clean ./hello --plan

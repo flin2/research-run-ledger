@@ -95,6 +95,15 @@ def facts(store, run):
         ).fetchone()
 
 
+def record_seal_end(scheduler, capsys, driver, submitted):
+    """Let the ledger see the seal job end, which `clean` needs and the first `wait` does not wait for.
+
+    A second `wait` records it and, unlike `reconcile`, leaves the scratch for `clean` to remove.
+    """
+    scheduler.wait(driver, submitted["seal_job"]["id"], "COMPLETED", timeout=30)
+    call(capsys, 0, "wait", submitted["run_id"], "--poll", "0.5", "--deadline", "45s")
+
+
 def loop(
     environment,
     capsys,
@@ -128,6 +137,8 @@ def loop(
     waited = call(capsys, 0, "wait", run, "--poll", "0.5", "--deadline", "45s")
     assert waited["result"]["verdict"] == "done"
     assert facts(store, run)[:3] == ("succeeded", "sealed", "met")
+    if driver != "direct":
+        record_seal_end(scheduler, capsys, driver, result)
     if same_host:
         fetch(repo, run, host_identity(), base / "same-host")
         denied = call(capsys, 3, "clean", run)["result"]["runs"][0]

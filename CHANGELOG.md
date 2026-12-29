@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — 2026-12-28
+
+The first version on PyPI after 0.2.0. Version 0.3.0 has a tag on GitHub but is not on PyPI: one of its tests failed on a slow macOS machine. The program is the same as in 0.3.0, so read [0.3.0](#030--2026-12-28) for what is new and what to do before you upgrade.
+
+- The tests now let the seal job end before they clean a run.
+- The quickstart says what to do when `clean` refuses because the seal job was still ending.
+
 ## 0.3.0 — 2026-12-28
 
 New:

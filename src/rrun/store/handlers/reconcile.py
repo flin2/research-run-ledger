@@ -43,7 +43,9 @@ def record_receipt(ctx, args):
     payload = ctx.connection.execute(
         "SELECT outcome FROM jobs WHERE run_id = ? AND role != 'seal'", (run_id,)
     ).fetchall()
-    if not payload or any(row["outcome"] not in ("succeeded", "failed", "cancelled") for row in payload):
+    # An abandoned run's seal is recorded once no job of it can run; the ledger may never learn how its jobs ended.
+    ended = payload and all(row["outcome"] in ("succeeded", "failed", "cancelled") for row in payload)
+    if run["launch_state"] != "abandoned" and not ended:
         raise LedgerError("seal_jobs_active", "payload jobs have not all reached a terminal state")
     result = record(ctx, args, emit_changes=False)
     ctx.event(kind="seal.receipt", run_id=run_id, detail={"receipt_number": number, "args": args, "result": result})
@@ -54,7 +56,6 @@ def record_receipt(ctx, args):
 def register_seal_job(ctx, args):
     """Register one accepted seal job under the site lease."""
     import re
-    from rrun.model.outcome import freeze_allowed
 
     fields = {"run_id", "holder", "name", "id", "visible_id", "resources", "allocation"}
     if set(args) != fields:
@@ -97,14 +98,15 @@ def register_seal_job(ctx, args):
         ):
             raise ValueError("seal job identity conflicts with existing job")
         return {"name": args["name"], "id": args["id"], "created": False}
-    if run["outputs_state"] != "open" or not freeze_allowed(
-        {row["job_name"]: row["outcome"] for row in rows if row["role"] != "seal"}
-    ):
-        raise LedgerError("seal_jobs_active", "payload jobs are not eligible for sealing")
-    if any(row["outcome"] not in ("succeeded", "failed", "cancelled") for row in rows if row["role"] != "seal"):
-        raise LedgerError("seal_jobs_active", "payload jobs have not all reached a terminal state")
-    if any(row["role"] == "seal" and row["outcome"] not in ("succeeded", "failed", "cancelled") for row in rows):
-        raise ValueError("an outstanding seal job already exists")
+    if run["outputs_state"] != "open":
+        raise LedgerError("seal_jobs_active", "outputs are already sealed")
+    # As for a receipt above: the site's check of an abandoned run found that none of its jobs can run.
+    if run["launch_state"] != "abandoned":
+        active = [row for row in rows if row["outcome"] not in ("succeeded", "failed", "cancelled")]
+        if any(row["role"] != "seal" for row in active):
+            raise LedgerError("seal_jobs_active", "payload jobs have not all reached a terminal state")
+        if active:
+            raise ValueError("an outstanding seal job already exists")
     ordinal = max((row["ordinal"] for row in rows), default=-1) + 1
     ctx.connection.execute(
         "INSERT INTO jobs (run_id, job_name, ordinal, role, scheduler_job_id, scheduler_visible_id, submitted_at) "
@@ -130,16 +132,26 @@ def register_seal_job(ctx, args):
 
 
 def runs(ctx, args):
-    """List submitted run directories that may still need reconciliation."""
+    """List submitted run directories that may still need reconciliation, and apart from them abandoned ones.
+
+    A client that does not read the second list leaves abandoned runs alone: no payload is to be submitted for them.
+    """
     if set(args) != {"site"} or (args["site"] is not None and not isinstance(args["site"], str)):
         raise ValueError("site must be text or null")
-    rows = ctx.connection.execute(
-        "SELECT run_id, site_key FROM runs WHERE launch_state = 'submitted' AND run_directory IS NOT NULL "
-        "AND site_key IS NOT NULL AND site_data_state != 'cleaned' AND (? IS NULL OR site_key = ?) "
-        "ORDER BY site_key, run_id",
-        (args["site"], args["site"]),
-    ).fetchall()
-    return {"runs": [dict(row) for row in rows]}
+
+    def listed(condition):
+        rows = ctx.connection.execute(
+            "SELECT run_id, site_key FROM runs WHERE " + condition + " AND run_directory IS NOT NULL "
+            "AND site_key IS NOT NULL AND (? IS NULL OR site_key = ?) ORDER BY site_key, run_id",
+            (args["site"], args["site"]),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    return {
+        "runs": listed("launch_state = 'submitted' AND site_data_state != 'cleaned'"),
+        # Without a recorded run directory no scheduler was ever called, and nothing is on the site to settle.
+        "abandoned": listed("launch_state = 'abandoned' AND site_data_state = 'present'"),
+    }
 
 
 def record_cleanup(ctx, args):

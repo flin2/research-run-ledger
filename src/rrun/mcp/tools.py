@@ -26,8 +26,8 @@ TOOLS.update(
         "submit": (
             "submit",
             (),
-            "spec dry_run resume site kind label entrypoint scratch resume_from memory walltime "
-            "cpus with_paths expect resource waive",
+            "spec dry_run resume site account kind label entrypoint scratch cache min_free resume_from memory walltime "
+            "cpus with_paths expect resource waive pins replaces",
         ),
         "wait": ("wait", (), "items poll timeout"),
         "reconcile": ("reconcile", (), "site"),
@@ -133,6 +133,7 @@ def _silence_stdout():
 
 def call(name, arguments, client, ledger=None):
     from rrun.cli import _parser
+    from rrun.commands.admin import detected_actor
 
     if not isinstance(name, str) or name not in TOOLS or not isinstance(arguments, dict):
         raise ValueError("Unknown tool or invalid arguments")
@@ -175,7 +176,8 @@ def call(name, arguments, client, ledger=None):
             args = _parser().parse_args(argv)
             # Commands run inside the server's process; a waiter must never signal it.
             args._embedded = True
-            if "RRUN_ACTOR" not in os.environ and client:
+            # The client's name is a fallback; a variable that identifies the session is the better source.
+            if "RRUN_ACTOR" not in os.environ and client and detected_actor() is None:
                 name, _version = client
                 if isinstance(name, str):
                     value = name.replace(",", "_").replace("=", "_").strip()

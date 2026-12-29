@@ -5,19 +5,21 @@
 import json
 from pathlib import Path
 import shlex
+import shutil
 import socket
 import sys
 
 import pytest
 
 from rrun.endpoint import reconcile
+from rrun.endpoint.server import identity
 
 
 # Scratch removal reads /proc and needs cgroups; elsewhere it correctly stays pending.
 LINUX_ONLY = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="scratch removal needs Linux /proc")
 
 
-def setup_scratch(tmp_path, driver="slurm", *, scratch_parent=None):
+def setup_scratch(tmp_path, driver="slurm", *, scratch_parent=None, schema=2, node=False):
     root = tmp_path / "run"
     state = root / "state"
     state.mkdir(parents=True)
@@ -36,18 +38,18 @@ def setup_scratch(tmp_path, driver="slurm", *, scratch_parent=None):
         "host": "node001" if driver == "slurm" else socket.gethostname(),
         "scratch_path": str(target),
     }
-    (root / "launch.json").write_text(
-        json.dumps(
-            {
-                "run_id": run_id,
-                "dir_run": str(root),
-                "driver": driver,
-                "scratch_place": str(place),
-                "node_scratch": None,
-                "process_tracking": "cgroup",
-            }
-        )
-    )
+    launch = {
+        "schema": schema,
+        "run_id": run_id,
+        "dir_run": str(root),
+        "driver": driver,
+        "process_tracking": "cgroup",
+    }
+    if schema == 1:
+        launch.update(scratch_place=None if node else str(place), node_scratch=str(place) if node else None)
+    else:
+        launch["scratch"] = {"kind": "node" if node else "place", "place": str(place), "parent": str(place)}
+    (root / "launch.json").write_text(json.dumps(launch))
     (state / ("cleanup." + attempt)).write_text(
         json.dumps({"schema": 1, "state": "pending", "scratch_path": str(target)})
     )
@@ -68,14 +70,14 @@ def setup_scratch(tmp_path, driver="slurm", *, scratch_parent=None):
     return args, target, state
 
 
-def commands(*, accounting=True, node="IDLE", track=True):
+def commands(*, accounting=True, node="IDLE", track=True, ended="COMPLETED"):
     def command(argv):
         if argv[0] == "scontrol" and argv[1:] == ["show", "config"]:
             return "ProctrackType = " + ("proctrack/cgroup" if track else "proctrack/linuxproc")
         if argv[0] == "squeue":
             return ""
         if argv[0] == "sacct":
-            return "42|42|COMPLETED|0:0|90|99|120|node001|1|20|0\n" if accounting else ""
+            return f"42|42|{ended}|0:0|90|99|120|node001|1|20|0\n" if accounting else ""
         if argv[0] == "scontrol":
             return "NodeName=node001 State=" + node + "\n"
         raise AssertionError(argv)
@@ -84,13 +86,22 @@ def commands(*, accounting=True, node="IDLE", track=True):
 
 
 @LINUX_ONLY
-def test_shared_removal_requires_terminal_accounting_and_healthy_node(tmp_path, monkeypatch):
-    args, target, state = setup_scratch(tmp_path)
-    for fake in (commands(accounting=False), commands(node="DOWN"), commands(track=False)):
+@pytest.mark.parametrize(
+    "schema,ended",
+    [
+        (1, "COMPLETED"),
+        (2, "COMPLETED"),
+        *((2, state) for state in ("NODE_FAIL", "PREEMPTED", "REQUEUED", "DEADLINE", "BOOT_FAIL")),
+    ],
+)
+def test_shared_removal_requires_terminal_accounting_and_healthy_node(tmp_path, monkeypatch, schema, ended):
+    args, target, state = setup_scratch(tmp_path, schema=schema)
+    refused = ({"accounting": False}, {"node": "DOWN"}, {"track": False}, {"ended": "RUNNING"})
+    for fake in (commands(**{"ended": ended, **change}) for change in refused):
         monkeypatch.setattr(reconcile, "_command", fake)
         assert reconcile.recover_shared(args, None)["state"] == "pending"
         assert target.is_dir()
-    monkeypatch.setattr(reconcile, "_command", commands())
+    monkeypatch.setattr(reconcile, "_command", commands(ended=ended))
     result = reconcile.recover_shared(args, None)
     assert result["state"] == "removed", result
     assert not target.exists()
@@ -138,15 +149,18 @@ def test_direct_scratch_needs_stopped_unit_and_empty_cgroup(
         assert receipt["evidence"]["unit"] == unit
 
 
+@LINUX_ONLY
 def test_scratch_symlink_out_is_never_followed(tmp_path, monkeypatch):
     args, target, _ = setup_scratch(tmp_path)
     outside = tmp_path / "outside"
-    outside.write_text("keep")
-    (target / "link").symlink_to(outside)
+    outside.mkdir()
+    (outside / "keep").write_text("keep")
+    (target / "file").symlink_to(outside / "keep")
+    (target / "folder").symlink_to(outside, target_is_directory=True)
     monkeypatch.setattr(reconcile, "_command", commands())
     result = reconcile.recover_shared(args, None)
-    assert result["state"] == "pending"
-    assert outside.read_text() == "keep" and target.is_dir()
+    assert result["state"] == "removed", result
+    assert (outside / "keep").read_text() == "keep" and not target.exists()
 
 
 @LINUX_ONLY
@@ -165,21 +179,67 @@ def test_recovery_refuses_symlink_below_frozen_root(tmp_path, monkeypatch):
     assert not (state / "reconcile.cleanup.42.r0.json").exists()
 
 
-@pytest.mark.parametrize("side", ["inside", "outside"])
+@LINUX_ONLY
+@pytest.mark.parametrize("case", ["shared", "shared_above", "node_above", "without_record"])
+def test_absent_folder_settles_the_attempt(tmp_path, monkeypatch, case):
+    args, target, state = setup_scratch(tmp_path, node=case == "node_above")
+    shutil.rmtree(target if case in ("shared", "without_record") else target.parent)
+    if case == "node_above":
+        # On the owner's node, which may give each job a disk of its own.
+        args["on_node"] = True
+        monkeypatch.setenv("SLURM_JOB_ID", "85")
+        monkeypatch.setattr(socket, "gethostname", lambda: "node001")
+    elif case == "without_record":
+        (state / "scratch_owner.42.r0.json").unlink()
+    monkeypatch.setattr(reconcile, "_command", commands(accounting=False))
+    assert reconcile.recover_shared(args, None)["state"] == "pending"
+    monkeypatch.setattr(reconcile, "_command", commands())
+    result = reconcile.recover_shared(args, None)
+    if case == "shared_above":
+        assert result["state"] == "pending" and str(target.parent) in result["reason"]
+    else:
+        assert result["state"] == "removed" and "already gone" in result["reason"], result
+
+
+@pytest.mark.parametrize("here", [True, False])
+def test_only_the_recorded_host_confirms_a_direct_job_without_owner_record(tmp_path, here):
+    args, _, state = setup_scratch(tmp_path, "direct")
+    receipt = state / ("cleanup." + args["attempt"])
+    receipt.write_text(json.dumps({"schema": 1, "state": "pending", "scratch_path": None}))
+    (state / ("scratch_owner." + args["attempt"] + ".json")).unlink()
+    # systemd answers the same for a unit that is over and for one on another host.
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text(
+        "#!/bin/sh\nprintf '%s\\n' LoadState=not-found ActiveState=inactive KillMode=control-group ControlGroup=\n"
+        "exit 1\n"
+    )
+    systemctl.chmod(0o755)
+    args["commands"]["systemctl"] = str(systemctl)
+    args["host"] = identity()["host"] if here else "elsewhere.example"
+    result = reconcile.recover_shared(args, None)
+    assert result["state"] == json.loads(receipt.read_text())["state"] == ("not_created" if here else "pending")
+    assert here or "elsewhere.example" in result["reason"]
+
+
+@pytest.mark.parametrize("side", ["inside", "outside", "no_outside"])
 def test_mismatching_owner_stays_pending(tmp_path, monkeypatch, side):
     args, target, state = setup_scratch(tmp_path)
     owner = target / ".rrun-owner.json" if side == "inside" else state / "scratch_owner.42.r0.json"
-    value = json.loads(owner.read_text())
-    value["run_id"] = "other/run"
-    owner.write_text(json.dumps(value))
+    if side == "no_outside":
+        owner.unlink()
+    else:
+        value = json.loads(owner.read_text())
+        value["run_id"] = "other/run"
+        owner.write_text(json.dumps(value))
     monkeypatch.setattr(reconcile, "_command", commands())
     assert reconcile.recover_shared(args, None)["state"] == "pending"
     assert target.is_dir()
 
 
 @LINUX_ONLY
+@pytest.mark.parametrize("schema", [1, 2])
 @pytest.mark.parametrize("without_restarts", [False, True])
-def test_node_recovery_job_is_pinned_and_can_complete(tmp_path, monkeypatch, python38, without_restarts):
+def test_node_recovery_job_is_pinned_and_can_complete(tmp_path, monkeypatch, python38, without_restarts, schema):
     import os
     import socket
     import subprocess
@@ -189,18 +249,15 @@ def test_node_recovery_job_is_pinned_and_can_complete(tmp_path, monkeypatch, pyt
 
     alias = tmp_path / "alias"
     alias.symlink_to(tmp_path, target_is_directory=True)
-    args, target, state = setup_scratch(tmp_path, scratch_parent=alias)
+    args, target, state = setup_scratch(tmp_path, scratch_parent=alias, schema=schema, node=True)
     root = state.parent
-    launch = json.loads((root / "launch.json").read_text())
-    launch["node_scratch"] = launch["scratch_place"]
-    launch["scratch_place"] = None
-    (root / "launch.json").write_text(json.dumps(launch))
     host = socket.gethostname().split(".", 1)[0]
     for path in (target / ".rrun-owner.json", state / "scratch_owner.42.r0.json"):
         owner = json.loads(path.read_text())
         owner["host"] = host
         path.write_text(json.dumps(owner))
-    (root / "launcher.py").write_text(Path(launcher.__file__).read_text())
+    # The run's own launcher may predate what the recovery calls, so the job brings the current one.
+    (root / "launcher.py").write_text("# an earlier launcher without scratch_location\n")
     bindir = tmp_path / "bin"
     bindir.mkdir()
     row = "42|42|COMPLETED|0:0|90|99|120|" + host + "|1|20"
@@ -227,6 +284,7 @@ done
         path.chmod(0o755)
     args["commands"] = {name: str(bindir / name) for name in ("scontrol", "squeue", "sacct")}
     args["program"] = Path(reconcile.__file__).read_text()
+    args["launcher"] = Path(launcher.__file__).read_text()
     args["python"] = python38
     submitted = []
     monkeypatch.setattr(submit, "_run", lambda argv: submitted.append(argv) or (0, "85\n", ""))
@@ -245,17 +303,40 @@ done
     assert receipt["scratch_path"] == str(target)
 
 
+def test_recovery_that_finished_before_its_id_was_written_does_not_block_clean(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from rrun.endpoint import cleanup, launcher, submit
+
+    args, _target, state = setup_scratch(tmp_path, node=True)
+    monkeypatch.setattr(reconcile, "_command", commands())
+    monkeypatch.setattr(submit, "_run", lambda argv: (0, "85\n", ""))
+
+    def lost(name):
+        raise ConnectionError(name)
+
+    request = {**args, "program": "", "launcher": Path(launcher.__file__).read_text(), "python": sys.executable}
+    with pytest.raises(ConnectionError):
+        reconcile.submit_node_recovery(request, SimpleNamespace(checkpoint=lost))
+
+    def issues():
+        inspected = reconcile.inspect_state({"run_directory": args["run_directory"]}, None)
+        with cleanup._directory(str(state)) as fd:
+            return list(cleanup._reconcile_writers({"recovery": args, "job_names": []}, inspected, fd))
+
+    assert "unconfirmed" in issues()[0]
+    receipt = state / "cleanup.42.r0"
+    receipt.write_text(json.dumps({**json.loads(receipt.read_text()), "state": "removed"}))
+    assert issues() == []
+
+
 def test_node_recovery_unknown_started_marker_is_never_resubmitted(tmp_path, monkeypatch):
     import sys
     from types import SimpleNamespace
-    from rrun.endpoint import submit
+    from rrun.endpoint import launcher, submit
 
-    args, target, state = setup_scratch(tmp_path)
-    root = state.parent
-    launch = json.loads((root / "launch.json").read_text())
-    launch["node_scratch"] = launch["scratch_place"]
-    launch["scratch_place"] = None
-    (root / "launch.json").write_text(json.dumps(launch))
+    args, target, state = setup_scratch(tmp_path, node=True)
+    args["launcher"] = Path(launcher.__file__).read_text()
     args["program"] = Path(reconcile.__file__).read_text()
     args["python"] = sys.executable
     monkeypatch.setattr(reconcile, "_command", commands())
@@ -270,7 +351,7 @@ def test_node_recovery_unknown_started_marker_is_never_resubmitted(tmp_path, mon
 
 @LINUX_ONLY
 def test_shared_scratch_takes_precedence_when_site_also_has_node_scratch(tmp_path, monkeypatch):
-    args, target, state = setup_scratch(tmp_path)
+    args, target, state = setup_scratch(tmp_path, schema=1)
     launch_path = state.parent / "launch.json"
     launch = json.loads(launch_path.read_text())
     launch["node_scratch"] = "/node/scratch"
@@ -339,8 +420,11 @@ def test_unsafe_attempt_evidence_never_removes_scratch(tmp_path, monkeypatch, ca
                 return result.replace("COMPLETED", "NODE_FAIL")
             if case == "wrong_restart":
                 return result.rsplit("|", 1)[0] + "|1\n"
-        if case == "wrong_host" and argv[0] == "scontrol" and argv[1] == "-o":
-            return "NodeName=node002 State=IDLE\n"
+        if argv[:2] == ["scontrol", "-o"]:
+            if case == "node_failure":
+                return "NodeName=node001 State=DOWN*\n"
+            if case == "wrong_host":
+                return "NodeName=node002 State=IDLE\n"
         return result
 
     monkeypatch.setattr(reconcile, "_command", evidence)
@@ -355,6 +439,18 @@ def test_lost_cleanup_receipt_is_recovered_from_durable_marker(tmp_path, monkeyp
 
     args, target, state = setup_scratch(tmp_path)
     monkeypatch.setattr(reconcile, "_command", commands())
+    remove = launcher.remove_folder
+
+    def cut(*args, **kwargs):
+        raise OSError("simulated loss before the removal")
+
+    monkeypatch.setattr(launcher, "remove_folder", cut)
+    assert reconcile.recover_shared(args, None)["state"] == "pending" and target.exists()
+    monkeypatch.setattr(launcher, "remove_folder", remove)
+    # Resumed from another login node, where the file system has another device number.
+    marker = state / "reconcile.cleanup.42.r0.json"
+    saved = json.loads(marker.read_text())
+    marker.write_text(json.dumps({**saved, "device": saved["device"] + 1}))
     replace = launcher._replace_json
 
     def lost_reply(path, value):
@@ -373,13 +469,10 @@ def test_lost_cleanup_receipt_is_recovered_from_durable_marker(tmp_path, monkeyp
 def test_failed_node_recovery_is_reported_without_a_second_submission(tmp_path, monkeypatch):
     import sys
     from types import SimpleNamespace
-    from rrun.endpoint import submit
+    from rrun.endpoint import launcher, submit
 
-    args, target, state = setup_scratch(tmp_path)
-    launch = json.loads((state.parent / "launch.json").read_text())
-    launch["node_scratch"] = launch["scratch_place"]
-    launch["scratch_place"] = None
-    (state.parent / "launch.json").write_text(json.dumps(launch))
+    args, target, state = setup_scratch(tmp_path, node=True)
+    args["launcher"] = Path(launcher.__file__).read_text()
     args["program"] = Path(reconcile.__file__).read_text()
     args["python"] = sys.executable
     normal = commands()

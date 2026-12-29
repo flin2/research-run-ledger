@@ -16,7 +16,7 @@ import time
 import xml.etree.ElementTree as ET
 
 ROOT = Path(os.environ["RRUN_STANDIN_STATE"])
-TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT"}
+TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL", "PREEMPTED"}
 
 
 @contextlib.contextmanager
@@ -521,6 +521,9 @@ def query(scheduler, command, args):
         elif args[5] == "-j":
             lookup_jobs = args[6].split(",")
             args = args[:5] + args[7:]
+    if command == "squeue":
+        # The stand-in has no hidden partitions, so "all of them" lists what the default does.
+        args = [arg for arg in args if arg != "-a"]
     if command == "squeue" and not (
         len(args) == 6 and args[:3] == ["-h", "-r", "-u"] and args[4] == "-o" and args[5] in ("%i|%T|%r", "%i|%k")
     ):
@@ -608,7 +611,9 @@ def query(scheduler, command, args):
                 continue
             variables = ",".join(f"{k}={v}" for k, v in row.get("variables", {}).items())
             jid = str(row["id"]) + ("[]" if row["index"] is not None else "") + ".server"
-            print(f"Job Id: {jid}\n    Job_Owner = {row.get('owner', 'alice')}@server\n    Variable_List = {variables}")
+            state = {"PENDING": "Q", "RUNNING": "R"}.get(row["state"], "C")
+            print(f"Job Id: {jid}\n    Job_Owner = {row.get('owner', 'alice')}@server\n    job_state = {state}")
+            print(f"    Variable_List = {variables}")
             for name, value in row.get("accepted", {}).items():
                 print(f"    {name} = {value}")
     else:

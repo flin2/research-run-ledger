@@ -66,6 +66,44 @@ def invoke(capsys, *args):
     return code, json.loads(captured.out)
 
 
+def stored_record(base, run_id):
+    """The bytes of run.json as the ledger's rows alone give them."""
+    with sqlite3.connect(base / "store" / "store.sqlite3") as db:
+        db.row_factory = sqlite3.Row
+        run = db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        (spec,) = db.execute("SELECT spec_text FROM run_specs WHERE run_id=?", (run_id,)).fetchone()
+        (name,) = db.execute(
+            "SELECT directory_name FROM snapshots WHERE manifest_digest=?", (run["snapshot_digest"],)
+        ).fetchone()
+        repositories = db.execute(
+            "SELECT layout_path, commit_id FROM run_repositories WHERE run_id=? ORDER BY layout_path", (run_id,)
+        ).fetchall()
+    spec = json.loads(spec)
+    record = {key: run[key] for key in ("run_id", "label", "kind", "account", "registered_at")}
+    record.update(
+        schema=1,
+        project="proj",
+        site=run["site_key"],
+        repositories=[
+            {
+                "role": "entry" if row["layout_path"] == "proj" else "with",
+                "key": Path(row["layout_path"]).name,
+                "commit": row["commit_id"],
+                "path": row["layout_path"],
+            }
+            for row in repositories
+        ],
+        snapshot={
+            "directory": run["run_root"] + "/proj/snapshots/" + name,
+            "digest": run["snapshot_digest"],
+        },
+        replaces=spec.get("replaces"),
+        pins=spec.get("pins", {}),
+        spec=spec,
+    )
+    return (json.dumps(record, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode()
+
+
 def test_single_job_submits_and_seals_inline(prepared, capsys):
     repo, scheduler, tmp_path = prepared
     code, result = invoke(capsys, "submit.toml")
@@ -220,6 +258,62 @@ def test_submit_refuses_binding_added_after_ledger_selection(prepared, monkeypat
         assert connection.execute("SELECT COUNT(*) FROM manifests").fetchone() == (0,)
 
 
+def test_payload_environment_does_not_depend_on_the_submitter(prepared, capsys, monkeypatch, tool_env):
+    import pwd
+
+    from rrun.endpoint import manifest
+
+    repo, scheduler, _tmp_path = prepared
+    account = pwd.getpwuid(os.getuid())
+    for name in list(os.environ):
+        if name.startswith(("SLURM_", "SLURMD_", "PBS_")):
+            monkeypatch.delenv(name)
+    site = Path(tool_env["XDG_CONFIG_HOME"]) / "rrun/sites/test.toml"
+    site.write_text(site.read_text() + '\n[env]\nLANG="C"\nPATH="$HOME/bin:/usr/bin:/bin"\n')
+    (repo / "run.sh").write_text('#!/bin/bash\nenv -0 > "$DIR_RUN/output/env-$RUN_TASK_INDEX"\n')
+    (repo / "submit.toml").write_text(
+        'kind="validation"\nentrypoint="run.sh"\n[env]\nLANG="C.UTF-8"\nNOTE="one\\nfor ${USER}"\n'
+        '[[job]]\nname="map"\narray="3-4"\n'
+    )
+    git(repo, "add", "run.sh", "submit.toml")
+    git(repo, "commit", "-qm", "print the environment")
+    code, plan = invoke(capsys, "submit.toml", "--dry-run")
+    assert code == 0, plan
+    expected_env = {"LANG": "C.UTF-8", "PATH": "$HOME/bin:/usr/bin:/bin", "NOTE": "one\nfor ${USER}"}
+    assert plan["result"]["spec"]["env"] == expected_env
+    seen = []
+    for variables in ({"FIRST_SUBMITTER": "1", "LANG": "de_DE.UTF-8"}, {"SECOND_SUBMITTER": "2", "LC_TIME": "C"}):
+        with monkeypatch.context() as patch:
+            for name, value in variables.items():
+                patch.setenv(name, value)
+            code, reply = invoke(capsys, "submit.toml")
+        assert code == 0, reply
+        result = reply["result"]
+        scheduler.wait("slurm", result["seal_job"]["id"], "COMPLETED")
+        run_dir = Path(result["run_directory"])
+        assert json.loads((run_dir / "launch.json").read_text())["env"] == expected_env
+        sealed = manifest.decode_manifest(
+            (run_dir / "state" / json.loads((run_dir / "state/seal.1.json").read_text())["manifest_file"]).read_bytes()
+        )
+        for index in ("3", "4"):
+            entries = (run_dir / "output" / ("env-" + index)).read_text().split("\0")
+            actual = dict(entry.split("=", 1) for entry in entries if entry)
+            # Bash sets these itself, and macOS adds the last to every process.
+            for name in ("PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"):
+                actual.pop(name, None)
+            (record,) = (run_dir / "logs").glob("map.*." + index + ".r0.env")
+            lines = record.read_text(encoding="ascii").splitlines()
+            assert {name: json.loads(value) for name, value in (line.split("=", 1) for line in lines)} == actual
+            assert "logs/" + record.name in {entry["path"] for entry in sealed}
+            assert actual["RUN_TASK_INDEX"] == index and actual["SLURM_ARRAY_TASK_ID"] == index
+            assert actual["NOTE"] == "one\nfor " + account.pw_name and actual["LANG"] == "C.UTF-8"
+            assert actual["HOME"] == account.pw_dir and actual["PATH"] == account.pw_dir + "/bin:/usr/bin:/bin"
+            seen.append(sorted(name for name in actual if not name.startswith("SLURM")))
+    own = "DIR_RUN DIR_SNAPSHOT DIR_OUTPUT DIR_SCRATCH TMPDIR DIR_CACHE DIR_CHECKPOINT DIR_RESUME_CHECKPOINT"
+    own += " RUN_ID RUN_JOB RUN_TASK_INDEX RUN_CPUS HOME USER LOGNAME SHELL PATH LANG NOTE"
+    assert seen == [sorted(own.split())] * 4
+
+
 def test_two_jobs_one_array_submits_one_seal(prepared, capsys):
     repo, scheduler, tmp_path = prepared
     (repo / "submit.toml").write_text(
@@ -332,6 +426,8 @@ def test_checkpoint_resume_never_duplicates(prepared, checkpoint):
     assert resumed.returncode == 0, (resumed.stdout, resumed.stderr)
     result = json.loads(resumed.stdout)["result"]
     assert len(result["jobs"]) == 2 and result["seal_job"] is not None
+    # Whether it was written before the interruption or after it, the record is what the ledger's rows give.
+    assert (Path(result["run_directory"]) / "run.json").read_bytes() == stored_record(tmp_path, result["run_id"])
     counts.append(len({row["id"] for row in scheduler.rows("slurm")}))
     again = run_launched("rrun", ["submit", "--resume", "@last", "--json"], cwd=repo)
     assert again.returncode == 0, (again.stdout, again.stderr)
@@ -505,10 +601,13 @@ def test_resume_from_freezes_source_checkpoint(prepared, capsys):
     assert len({row["id"] for row in scheduler.rows("slurm")}) == 2
 
 
-def test_registered_resume_rebuilds_frozen_commit_after_head_moves(prepared):
+def test_registered_resume_rebuilds_frozen_commit_after_head_moves(prepared, tool_env):
     from support.launcher import run_launched
 
     repo, scheduler, tmp_path = prepared
+    site = Path(tool_env["XDG_CONFIG_HOME"]) / "rrun/sites/test.toml"
+    original = site.read_text()
+    site.write_text(original + '\n[env]\nMARK="registered"\n')
     stopped = run_launched(
         "rrun", ["submit", "submit.toml", "--json"], env={"RRUN_TEST": "checkpoint=submit.registered"}, cwd=repo
     )
@@ -516,11 +615,44 @@ def test_registered_resume_rebuilds_frozen_commit_after_head_moves(prepared):
     (repo / "run.sh").write_text("#!/bin/bash\nexit 42\n")
     git(repo, "add", "run.sh")
     git(repo, "commit", "-qm", "later commit")
+    site.write_text(original + '\n[env]\nMARK="edited"\n')
     resumed = run_launched("rrun", ["submit", "--resume", "@last", "--json"], cwd=repo)
     assert resumed.returncode == 0, (resumed.stdout, resumed.stderr)
     result = json.loads(resumed.stdout)["result"]
     scheduler.wait("slurm", result["jobs"][0]["id"], "COMPLETED")
+    assert json.loads((Path(result["run_directory"]) / "launch.json").read_text())["env"] == {"MARK": "registered"}
     assert len({row["id"] for row in scheduler.rows("slurm")}) == 1
+
+
+@pytest.mark.parametrize("stop", [None, "submit.registered"], ids=["uninterrupted", "resumed"])
+def test_a_reverted_change_reuses_the_first_snapshot(prepared, stop):
+    repo, scheduler, tmp_path = prepared
+
+    def submit(*args, env=None, code=0):
+        result = run_launched("rrun", ["submit", *args, "--json"], env=env, cwd=repo)
+        assert result.returncode == code, result.stdout + result.stderr
+        return None if code else json.loads(result.stdout)["result"]
+
+    first = submit("submit.toml")
+    (repo / "run.sh").write_text("#!/bin/bash\nexit 1\n")
+    git(repo, "commit", "-qam", "change the payload")
+    changed = submit("submit.toml")
+    assert changed["snapshot"]["directory_name"] != first["snapshot"]["directory_name"]
+    git(repo, "revert", "--no-edit", "HEAD")
+    if stop:
+        submit("submit.toml", env={"RRUN_TEST": "checkpoint=" + stop}, code=86)
+        third = submit("--resume", "@last")
+    else:
+        third = submit("submit.toml")
+    assert third["run_id"] not in (first["run_id"], changed["run_id"])
+    assert third["snapshot"] == {**first["snapshot"], "reused": True}
+    launch = json.loads((Path(third["run_directory"]) / "launch.json").read_text())
+    assert Path(launch["dir_snapshot"]).parent.name == first["snapshot"]["directory_name"]
+    scheduler.wait("slurm", third["jobs"][0]["id"], "COMPLETED")
+    with sqlite3.connect(tmp_path / "store" / "store.sqlite3") as connection:
+        assert connection.execute(
+            "SELECT commit_id FROM run_repositories WHERE run_id = ?", (third["run_id"],)
+        ).fetchall() == [(git(repo, "rev-parse", "HEAD"),)]
 
 
 def test_torque_array_dependencies_and_seal(prepared, capsys, tool_env):
@@ -688,7 +820,9 @@ def test_failed_scheduler_allocation_read_records_null_without_resubmitting(prep
     git(repo, "commit", "-qm", "resources")
     original = submit._run
     monkeypatch.setattr(
-        submit, "_run", lambda argv: (1, "", "query failed") if argv[0] == "scontrol" else original(argv)
+        submit,
+        "_run",
+        lambda argv, **lock: (1, "", "query failed") if argv[0] == "scontrol" else original(argv, **lock),
     )
     code, reply = invoke(capsys, "submit.toml")
     assert code == 0, reply
@@ -697,3 +831,114 @@ def test_failed_scheduler_allocation_read_records_null_without_resubmitting(prep
     code, repeated = invoke(capsys, "--resume", result["run_id"])
     assert code == 0 and repeated["result"] == result
     assert len({row["id"] for row in scheduler.rows("slurm")}) == 1
+
+
+def _storage_site(tool_env, base, storage=None, capabilities=None):
+    """Rewrite the fixture's site with more storage settings."""
+    tables = {"root": str(base / "root"), "scratch": {"default": str(base / "scratch")}, **(storage or {})}
+    write_site(
+        tool_env,
+        "test",
+        python=sys.executable,
+        tables={"scheduler": {"driver": "slurm"}, "storage": tables, "capabilities": capabilities or {}},
+    )
+
+
+def test_scratch_settings_from_the_project_and_the_spec(prepared, capsys, tool_env):
+    repo, _, base = prepared
+    scratch = {name: str(base / name) for name in ("default", "fast")}
+    storage = {
+        "scratch": scratch,
+        "cache": {"big": str(base / "big"), "small": str(base / "small")},
+        "needs_min_free": ["fast", "node"],
+    }
+    _storage_site(tool_env, base, storage, {"node_scratch": str(base / "node")})
+    project = repo / "rrun-project.toml"
+    project.write_text(project.read_text() + 'scratch="fast"\ncache="big"\nmin_free="2G"\n')
+
+    def planned(spec="", *flags):
+        (repo / "submit.toml").write_text('kind="validation"\nentrypoint="run.sh"\n' + spec)
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "spec", "--allow-empty")
+        return invoke(capsys, "submit.toml", "--dry-run", *flags)
+
+    def settings(reply):
+        assert reply[0] == 0, reply
+        return tuple(reply[1]["result"]["spec"][name] for name in ("scratch", "cache", "min_free"))
+
+    assert settings(planned()) == ("fast", "big", 2 * 1024**3)
+    assert settings(planned('scratch="default"\ncache="small"\nmin_free="0"\n')) == ("default", "small", 0)
+    assert settings(planned("", "--scratch", "node", "--cache", "small", "--min-free", "3")) == (
+        "node",
+        "small",
+        3 * 1024**2,
+    )
+    for flags, detail in (
+        (("--min-free", "0"), "needs a positive min_free"),
+        (("--scratch", "other"), "not in site storage.scratch"),
+        (("--cache", "other"), "not in site storage.cache"),
+    ):
+        code, reply = planned("", *flags)
+        assert code != 0 and detail in reply["error"]["message"], reply
+    assert planned("", "--scratch", "default", "--min-free", "0")[0] == 0
+    _storage_site(tool_env, base, storage)
+    code, reply = planned("", "--scratch", "node")
+    assert code != 0 and "capabilities.node_scratch" in reply["error"]["message"], reply
+
+
+def test_floor_stops_the_payload_until_there_is_room(prepared, capsys, tool_env):
+    repo, scheduler, base = prepared
+    quota = base / "quota"
+    quota.write_text("0\n")
+    command = [sys.executable, "-c", "import sys; print(open(sys.argv[1]).read().strip())", str(quota)]
+    _storage_site(tool_env, base, capabilities={"quota_free_command": command})
+    code, reply = invoke(capsys, "submit.toml", "--min-free", "1K")
+    assert code == 0, reply
+    run = reply["result"]["run_id"]
+    scheduler.wait("slurm", reply["result"]["jobs"][0]["id"], "FAILED")
+
+    def rrun(*args):
+        status = main([*args, "--json"])
+        output = capsys.readouterr().out
+        assert status == 0, output
+        return json.loads(output)["result"]
+
+    assert "no_space: " in rrun("logs", run)["text"]
+    rrun("reconcile", "--site", "test")
+    quota.write_text("unlimited\n")
+    rrun("resubmit", run, "--failed")
+    assert rrun("wait", run, "--poll", "0.5", "--deadline", "45s")["verdict"] == "done"
+
+
+def test_resume_launches_a_run_staged_with_the_bare_place(prepared, capsys):
+    from argparse import Namespace
+    import pwd
+
+    from rrun.commands.admin import build_client
+    from rrun.endpoint.layout import run_path
+    from rrun.sites.config import load_ledger_config
+
+    repo, scheduler, base = prepared
+    stopped = run_launched(
+        "rrun", ["submit", "submit.toml", "--json"], env={"RRUN_TEST": "checkpoint=submit.registered"}, cwd=repo
+    )
+    assert stopped.returncode == 86, stopped.stdout + stopped.stderr
+    with sqlite3.connect(base / "store" / "store.sqlite3") as db:
+        ((run,),) = db.execute("SELECT run_id FROM runs").fetchall()
+    # What 0.2.0 recorded when it staged a run: each configured place as it is, without the project's folder.
+    fields = {
+        "run_id": run,
+        "account": pwd.getpwuid(os.getuid()).pw_name,
+        "host_seen": socket.gethostname(),
+        "run_root": str(base / "root"),
+        "run_directory": run_path(str(base / "root"), *run.split("/")),
+        "scratch_place": "default",
+        "storage_places": {"default": str(base / "scratch")},
+        "checkpoint_run_id": None,
+    }
+    assert build_client(Namespace(actor=None), load_ledger_config()).write("run.staged", fields)["ok"]
+    code, reply = invoke(capsys, "--resume", "@last")
+    assert code == 0, reply
+    scratch = json.loads((Path(reply["result"]["run_directory"]) / "launch.json").read_text())["scratch"]
+    assert (scratch["kind"], scratch["place"], scratch["parent"]) == ("place", *[str(base / "scratch")] * 2)
+    scheduler.wait("slurm", reply["result"]["jobs"][0]["id"], "COMPLETED")

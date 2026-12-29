@@ -25,6 +25,7 @@ from rrun.common.output import ToolError, list_result, render_result, stamp_obse
 from rrun.common.session import endpoint_modules, open_site_session
 from rrun.common.sites import ABSENT
 from rrun.drivers.base import load_driver
+from rrun.endpoint.launcher import RUN_SCRATCH_FORMS
 from rrun.endpoint.reconcile import SACCT_USAGE_FIELDS
 from rrun.model.outcome import PatternError, match_pattern, validate_pattern
 from rrun.sites.config import load_ledger_config
@@ -80,15 +81,16 @@ def _root(run):
     return root
 
 
-def _site(config, name):
-    site = load_site_file(name, config=config)
+def _site(config, name, account=None):
+    """Load a site as the given account sees it, the site's own by default, and its driver; refuse an unknown one."""
+    site = load_site_file(name, config=config, account=account)
     driver = load_driver(site.tables["scheduler"]["driver"])(name, capabilities=site.tables["capabilities"])
     return site, driver
 
 
-def _session(site, config, *, actions=False):
+def _session(site, config, *, actions=False, stage=False):
     driver = load_driver(site.tables["scheduler"]["driver"])
-    modules = list(dict.fromkeys((*driver.endpoint_modules, "observe", "listing")))
+    modules = list(dict.fromkeys((*driver.endpoint_modules, "observe", "listing", *(("stage",) if stage else ()))))
     error_classes = ERROR_CLASSES
     if actions:
         if "actions" not in modules:
@@ -141,16 +143,17 @@ def _poll(driver, site, session, run):
     return observation
 
 
-def _bare(client, config, identifier):
+def _bare(client, config, identifier, account=None):
     site, separator, jobid = identifier.partition(":")
     if not separator or not site or not jobid:
         raise ToolError("usage", "expected SITE:JOBID", exit_class="usage")
-    _, driver = _site(config, site)
+    _, driver = _site(config, site, account)
     try:
         observation_job_key(driver.name, jobid)
     except ValueError as exc:
         raise ToolError("usage", f"invalid scheduler job ID: {jobid}", exit_class="usage") from exc
-    result = observe.observe_sites(client, config, [identifier], now=datetime.now(timezone.utc), timeout=TIMEOUT)[site]
+    now = datetime.now(timezone.utc)
+    result = observe.observe_sites(client, config, [identifier], now=now, timeout=TIMEOUT, account=account)[site]
     if result["status"] == "failed":
         raise ToolError("unreachable", result.get("reason", "observation failed"), exit_class="unreachable", retry=True)
     return result["observation"], result["bare"][jobid]
@@ -276,9 +279,9 @@ def queue(args):
             )
     items, times = [], []
     for key in dict.fromkeys(sites):
-        site, driver = _site(config, key)
+        site, driver = _site(config, key, args.account)
         dummy = "direct-000000000000" if driver.name == "direct" else "0"
-        snap, _ = _bare(client, config, key + ":" + dummy)
+        snap, _ = _bare(client, config, key + ":" + dummy, args.account)
         times.append(snap["observed_at"])
         owned = _tracked(client, config, key)
         for row in _latest(snap["executions"]):
@@ -407,9 +410,9 @@ def _accounting_rows(driver, observation, identifier, rows):
 def job(args):
     config, client = _context(args)
     if ":" in args.target and "/" not in args.target.split(":", 1)[0]:
-        snap, rows = _bare(client, config, args.target)
+        snap, rows = _bare(client, config, args.target, args.account)
         key, _, jobid = args.target.partition(":")
-        site, driver = _site(config, key)
+        site, driver = _site(config, key, args.account)
         if not rows:
             from rrun.model.evidence import JobEvidence
 
@@ -447,8 +450,10 @@ def job(args):
             ],
             "observed_at": snap["observed_at"],
         }
+    if getattr(args, "account", None) is not None:
+        raise ToolError("usage", "--account goes with SITE:JOBID; a run has its own account", exit_class="usage")
     run = _run(client, args.target)
-    site, driver = _site(config, run["run"]["site_key"])
+    site, driver = _site(config, run["run"]["site_key"], run["run"]["account"])
     with _session(site, config) as session:
         observation = _poll(driver, site, session, run)
         snap = _snap(observation)
@@ -593,7 +598,7 @@ def _live_usage(session, driver, observation, run):
 def usage(args):
     config, client = _context(args)
     run = _run(client, args.run)
-    site, driver = _site(config, run["run"]["site_key"])
+    site, driver = _site(config, run["run"]["site_key"], run["run"]["account"])
     _require(driver, "accounting")
     if not driver.site_capabilities.get("accounting", True):
         raise LedgerError("driver_capability_missing", f"accounting is disabled for site {site.key!r}")
@@ -652,7 +657,7 @@ def usage(args):
 def tasks(args):
     config, client = _context(args)
     run = _run(client, args.run)
-    site, driver = _site(config, run["run"]["site_key"])
+    site, driver = _site(config, run["run"]["site_key"], run["run"]["account"])
     with _session(site, config) as session:
         observation = _poll(driver, site, session, run)
     snap = _snap(observation)
@@ -695,7 +700,7 @@ def files(args):
     config, client = _context(args)
     run = _run(client, args.run)
     root = _root(run)
-    site, _ = _site(config, run["run"]["site_key"])
+    site, _ = _site(config, run["run"]["site_key"], run["run"]["account"])
     try:
         pattern = validate_pattern(args.glob or "*")
     except PatternError as exc:
@@ -726,7 +731,7 @@ def files(args):
 def cat(args):
     config, client = _context(args)
     run = _run(client, args.run)
-    site, _ = _site(config, run["run"]["site_key"])
+    site, _ = _site(config, run["run"]["site_key"], run["run"]["account"])
     with _session(site, config) as session:
         value = session.request("listing_cat", {"root": _root(run), "path": args.path}, timeout=TIMEOUT)
     return stamp_observed({"run_id": run["run"]["run_id"], "path": args.path, **value})
@@ -770,7 +775,7 @@ def logs(args):
     pattern = _grep(args.grep)
     config, client = _context(args)
     run = _run(client, args.run)
-    site, driver = _site(config, run["run"]["site_key"])
+    site, driver = _site(config, run["run"]["site_key"], run["run"]["account"])
     root = _root(run)
     with _session(site, config) as session:
         path = _log_path(session, root, scheduler=args.scheduler, task=args.task)
@@ -837,7 +842,7 @@ def logs(args):
 
 def capacity(args):
     config = load_ledger_config()
-    site, driver = _site(config, args.site)
+    site, driver = _site(config, args.site, args.account)
     _require(driver, "capacity")
     with _session(site, config) as session:
         result = driver.capacity(session, user=site.site["user"], timeout=TIMEOUT)
@@ -890,7 +895,11 @@ def _check_compute_job(session, site, driver, root, places):
 
     check_id = uuid.uuid4().hex
     direct_id = "direct-" + check_id[:12]
-    directory = str(PurePosixPath(root) / ".rrun-check" / check_id)
+    # In a root of several accounts each has its own folder, since the probe's folder must be its account's alone.
+    folder = ".rrun-check"
+    if site.accounts:
+        folder += "." + re.sub(r"[^A-Za-z0-9_.-]", "_", site.site["user"])
+    directory = str(PurePosixPath(root) / folder / check_id)
     defaults = site.tables["submit"]["defaults"]
     routing = {"slurm": ("partition", "account", "qos"), "torque": ("queue", "account"), "direct": ()}
     resources = {key: defaults[key] for key in routing[name] if defaults[key] is not ABSENT}
@@ -907,8 +916,11 @@ def _check_compute_job(session, site, driver, root, places):
         {
             "root": root,
             "places": places,
+            # The probe creates a missing node place by the launcher's own rule, so it carries the launcher.
+            "launcher": endpoint_modules(endpoint)["launcher"],
             "python": site.ssh["python"],
             "check_id": check_id,
+            **({"folder": folder} if site.accounts else {}),
             "direct_id": direct_id,
             "scheduler": name,
             "directives": rendered["directives"],
@@ -918,12 +930,148 @@ def _check_compute_job(session, site, driver, root, places):
     )
 
 
+def _shared_findings(session, site, root, checks):
+    """Fail the storage checks of a root or scratch places that cannot serve every account of a site."""
+    from rrun.commands.submit import _shared_places
+
+    problems = _shared_places(site, session, root, [*site.tables["storage"]["scratch"], "node"])
+    found = {("scratch.root" if name == "root" else name): text for name, text in problems["scratch"].items()}
+    found["root"] = problems["root"]
+    for name, problem in found.items():
+        if problem is None:
+            continue
+        check = next((item for item in checks if item["name"] == "storage." + name), None)
+        if check is None:
+            check = {"name": "storage." + name, "value": None}
+            checks.append(check)
+        check.update(ok=False, fix=problem)
+
+
+def _check_account(site, config, driver, checks, *, job_check, shared):
+    """Run the checks of one account in its own session; `shared` also checks what all accounts need."""
+    with _session(site, config, actions=job_check, stage=shared) as session:
+        checks.extend(
+            [
+                {"name": "login", "ok": True, "value": session.alias, "fix": None},
+                {
+                    "name": "identity",
+                    "ok": True,
+                    "value": {"user": session.hello.get("user"), "host": session.hello.get("host")},
+                    "fix": None,
+                },
+            ]
+        )
+        storage = site.tables["storage"]
+        if storage["resolver"] is not ABSENT:
+            response = _commands(session, [storage["resolver"]])[0]
+            if response["status"] != 0:
+                raise ToolError(
+                    "site_check_failed",
+                    "storage resolver failed",
+                    exit_class="incomplete",
+                    fix="check storage.resolver in the site file",
+                )
+            storage = parse_resolver_output(response["stdout"], source="storage resolver")
+        # Scratch inside the run directory is part of the root, which is probed; a cache is probed like scratch.
+        scratch = {
+            ("scratch.root" if name == "root" else name): path
+            for name, path in storage["scratch"].items()
+            if path not in RUN_SCRATCH_FORMS
+        }
+        scratch.update({"cache." + name: path for name, path in storage.get("cache", {}).items()})
+        places = {"root": storage["root"], **scratch}
+        probe = session.request("listing_probe", {"places": places}, timeout=TIMEOUT)
+        checks.append(
+            {
+                "name": "interpreter",
+                "ok": True,
+                "value": {"version": probe["python"], "path": probe["executable"]},
+                "fix": None,
+            }
+        )
+        for place in probe["places"]:
+            check = {
+                "name": "storage." + place["name"],
+                "ok": place["ok"],
+                "value": place,
+                "fix": None if place["ok"] else "check [storage] paths in the site file",
+            }
+            if site.accounts and place["name"] == "root" and place.get("group") != place.get("folder_group"):
+                check["warning"] = "a new file in the shared root does not get the root's group; chmod 2775 the root"
+            checks.append(check)
+        if shared:
+            _shared_findings(session, site, probe["places"][0]["path"], checks)
+        name = driver.name
+        versions = {
+            "slurm": ["squeue", "--version"],
+            "torque": ["qstat", "--version"],
+            "direct": ["systemctl", "--version"],
+        }
+        health = {
+            "slurm": ["squeue", "-h", "-r", "-u", site.site["user"], "-o", "%i|%T|%r"],
+            "torque": ["qstat", "-x", "-t"],
+            "direct": ["systemctl", "--user", "show-environment"],
+        }
+        commands = [versions[name], health[name]] if name in versions else []
+        quota = site.tables["capabilities"]["quota_command"]
+        if quota is not ABSENT:
+            try:
+                quota_argv = shlex.split(quota)
+                if not quota_argv:
+                    raise ValueError("command is empty")
+                commands.append(quota_argv)
+            except ValueError as exc:
+                raise ToolError("usage", f"invalid quota_command: {exc}", exit_class="usage") from exc
+        replies = _commands(session, commands) if commands else []
+        if name in versions:
+            version, healthy = replies[:2]
+            checks.append(
+                {
+                    "name": "scheduler_version",
+                    "ok": version["status"] == 0,
+                    "value": version["stdout"].strip() or version["stderr"].strip(),
+                    "fix": None if version["status"] == 0 else "check the scheduler version command",
+                }
+            )
+            checks.append(
+                {
+                    "name": "scheduler",
+                    "ok": healthy["status"] == 0,
+                    "value": name,
+                    "code": None if healthy["status"] == 0 else "scheduler_down",
+                    "fix": None if healthy["status"] == 0 else "check the scheduler and site connection",
+                }
+            )
+        else:
+            checks.append({"name": "scheduler", "ok": True, "value": name, "fix": None})
+        if quota is not ABSENT:
+            quota_result = replies[-1]
+            checks.append(
+                {
+                    "name": "quota",
+                    "ok": quota_result["status"] == 0,
+                    "value": quota_result["stdout"].strip() or quota_result["stderr"].strip(),
+                    "fix": None if quota_result["status"] == 0 else "check [capabilities] quota_command",
+                }
+            )
+        else:
+            checks.append({"name": "quota", "ok": True, "value": None, "fix": None})
+        if job_check and all(check["ok"] for check in checks if check["name"] != "quota"):
+            compute_places = {f"compute.storage.{name}": path for name, path in scratch.items()}
+            node_scratch = site.tables["capabilities"]["node_scratch"]
+            if node_scratch is not ABSENT:
+                compute_places["compute.node_scratch"] = node_scratch
+            root = probe["places"][0]["path"]
+            checks.extend(_check_compute_job(session, site, driver, root, compute_places))
+
+
 @_observed
 def site_check(args):
     job_check = getattr(args, "job", False)
+    chosen = getattr(args, "account", None)
     config = load_ledger_config()
     try:
-        site, driver = _site(config, args.site)
+        site, driver = _site(config, args.site, chosen)
     except ToolError as exc:
         result = stamp_observed(
             {
@@ -936,118 +1084,30 @@ def site_check(args):
         ) from exc
     checks = [{"name": "site_file", "ok": True, "value": str(site.path), "fix": None}]
     result = stamp_observed({"site": site.key, "checks": checks})
-    try:
-        with _session(site, config, actions=job_check) as session:
-            checks.extend(
-                [
-                    {"name": "login", "ok": True, "value": session.alias, "fix": None},
-                    {
-                        "name": "identity",
-                        "ok": True,
-                        "value": {"user": session.hello.get("user"), "host": session.hello.get("host")},
-                        "fix": None,
-                    },
-                ]
-            )
-            storage = site.tables["storage"]
-            if storage["resolver"] is not ABSENT:
-                response = _commands(session, [storage["resolver"]])[0]
-                if response["status"] != 0:
-                    raise ToolError(
-                        "site_check_failed",
-                        "storage resolver failed",
-                        exit_class="incomplete",
-                        fix="check storage.resolver in the site file",
-                    )
-                storage = parse_resolver_output(response["stdout"], source="storage resolver")
-            scratch = {("scratch.root" if name == "root" else name): path for name, path in storage["scratch"].items()}
-            places = {"root": storage["root"], **scratch}
-            probe = session.request("listing_probe", {"places": places}, timeout=TIMEOUT)
-            checks.append(
-                {
-                    "name": "interpreter",
-                    "ok": True,
-                    "value": {"version": probe["python"], "path": probe["executable"]},
-                    "fix": None,
-                }
-            )
-            for place in probe["places"]:
-                checks.append(
-                    {
-                        "name": "storage." + place["name"],
-                        "ok": place["ok"],
-                        "value": place,
-                        "fix": None if place["ok"] else "check [storage] paths in the site file",
-                    }
-                )
-            name = driver.name
-            versions = {
-                "slurm": ["squeue", "--version"],
-                "torque": ["qstat", "--version"],
-                "direct": ["systemctl", "--version"],
-            }
-            health = {
-                "slurm": ["squeue", "-h", "-r", "-u", site.site["user"], "-o", "%i|%T|%r"],
-                "torque": ["qstat", "-x", "-t"],
-                "direct": ["systemctl", "--user", "show-environment"],
-            }
-            commands = [versions[name], health[name]] if name in versions else []
-            quota = site.tables["capabilities"]["quota_command"]
-            if quota is not ABSENT:
-                try:
-                    quota_argv = shlex.split(quota)
-                    if not quota_argv:
-                        raise ValueError("command is empty")
-                    commands.append(quota_argv)
-                except ValueError as exc:
-                    raise ToolError("usage", f"invalid quota_command: {exc}", exit_class="usage") from exc
-            replies = _commands(session, commands) if commands else []
-            if name in versions:
-                version, healthy = replies[:2]
-                checks.append(
-                    {
-                        "name": "scheduler_version",
-                        "ok": version["status"] == 0,
-                        "value": version["stdout"].strip() or version["stderr"].strip(),
-                        "fix": None if version["status"] == 0 else "check the scheduler version command",
-                    }
-                )
-                checks.append(
-                    {
-                        "name": "scheduler",
-                        "ok": healthy["status"] == 0,
-                        "value": name,
-                        "code": None if healthy["status"] == 0 else "scheduler_down",
-                        "fix": None if healthy["status"] == 0 else "check the scheduler and site connection",
-                    }
-                )
-            else:
-                checks.append({"name": "scheduler", "ok": True, "value": name, "fix": None})
-            if quota is not ABSENT:
-                quota_result = replies[-1]
-                checks.append(
-                    {
-                        "name": "quota",
-                        "ok": quota_result["status"] == 0,
-                        "value": quota_result["stdout"].strip() or quota_result["stderr"].strip(),
-                        "fix": None if quota_result["status"] == 0 else "check [capabilities] quota_command",
-                    }
-                )
-            else:
-                checks.append({"name": "quota", "ok": True, "value": None, "fix": None})
-            if job_check and all(check["ok"] for check in checks if check["name"] != "quota"):
-                compute_places = {f"compute.storage.{name}": path for name, path in scratch.items()}
-                node_scratch = site.tables["capabilities"]["node_scratch"]
-                if node_scratch is not ABSENT:
-                    compute_places["compute.node_scratch"] = node_scratch
-                root = probe["places"][0]["path"]
-                checks.extend(_check_compute_job(session, site, driver, root, compute_places))
-                result = stamp_observed(result)
-    except ToolError as exc:
-        checks.append({"name": "session", "ok": False, "code": exc.code, "value": exc.message, "fix": exc.fix})
+    unreached = None
+    names = [chosen] if chosen else list(site.accounts) or [None]
+    for index, name in enumerate(names):
+        found = []
+        try:
+            view = _site(config, args.site, name)[0] if site.accounts else site
+            _check_account(view, config, driver, found, job_check=job_check, shared=bool(site.accounts) and not index)
+        except ToolError as exc:
+            found.append({"name": "session", "ok": False, "code": exc.code, "value": exc.message, "fix": exc.fix})
+            unreached = unreached or exc
+        if site.accounts:
+            found = [{**check, "account": name or site.site["user"]} for check in found]
+        checks.extend(found)
+    if job_check:
+        result = stamp_observed(result)
+    if unreached is not None:
         raise ToolError(
-            exc.code, exc.message, exit_class=exc.exit_class, retry=exc.retry, fix=exc.fix, result=result
-        ) from exc
+            unreached.code,
+            unreached.message,
+            exit_class=unreached.exit_class,
+            retry=unreached.retry,
+            fix=unreached.fix,
+            result=result,
+        ) from unreached
     failed = [check for check in checks if not check["ok"]]
     if failed:
         down = next((item for item in failed if item.get("code") == "scheduler_down"), None)
@@ -1099,3 +1159,5 @@ def add_commands(subparsers: Any, options: Callable[[Any], None]) -> None:
     parsers["files"].add_argument("--markers", action="store_true")
     parsers["cat"].add_argument("path")
     parsers["capacity"].add_argument("site")
+    for name in ("queue", "job", "capacity"):
+        parsers[name].add_argument("--account", help="one of the site's accounts; without it, the site's own")

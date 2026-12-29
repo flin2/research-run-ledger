@@ -4,10 +4,13 @@
 
 import base64
 import fnmatch
+import grp
 import os
+import pwd
 import re
 import stat
 import sys
+import tempfile
 
 from .server import OpError
 
@@ -123,6 +126,28 @@ def listing(args, ctx):
     return {"items": items, "truncated": truncated, "next": start + MAX_ENTRIES if truncated else None}
 
 
+def _name(lookup, number, field):
+    try:
+        return getattr(lookup(number), field)
+    except KeyError:
+        return str(number)
+
+
+def _new_file(folder):
+    """Make one file in a folder, say who owns it and which group it got, and remove it."""
+    descriptor, path = tempfile.mkstemp(prefix=".rrun-probe-", dir=folder)
+    try:
+        info = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+        os.unlink(path)
+    return {
+        "owner": _name(pwd.getpwuid, info.st_uid, "pw_name"),
+        "group": _name(grp.getgrgid, info.st_gid, "gr_name"),
+        "folder_group": _name(grp.getgrgid, os.stat(folder).st_gid, "gr_name"),
+    }
+
+
 def probe(args, ctx):
     """Inspect configured storage places and the running interpreter."""
     places = []
@@ -130,7 +155,8 @@ def probe(args, ctx):
         expanded = os.path.expanduser(os.path.expandvars(path))
         try:
             info = os.statvfs(expanded)
-            places.append({"name": name, "path": expanded, "ok": True, "free_bytes": info.f_bavail * info.f_frsize})
+            place = {"name": name, "path": expanded, "ok": True, "free_bytes": info.f_bavail * info.f_frsize}
+            places.append({**place, **_new_file(expanded)})
         except OSError as exc:
             places.append({"name": name, "path": expanded, "ok": False, "error": str(exc)})
     return {"python": sys.version.split()[0], "executable": sys.executable, "places": places}

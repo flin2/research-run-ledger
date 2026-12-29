@@ -6,8 +6,8 @@ import os
 import shlex
 
 
-def header(driver, *, python, run_dir, job_name, directives):
-    """Return a header whose interpreter failure is itself an exit receipt."""
+def header(driver, *, python, run_dir, job_name, directives, options=()):
+    """Return a header whose interpreter failure is itself an exit receipt; `options` are the interpreter's."""
     if driver not in {"slurm", "torque", "direct"}:
         raise ValueError("unknown driver")
     if not os.path.isabs(python) or not os.path.isabs(run_dir):
@@ -78,7 +78,7 @@ fi""".splitlines()
             'exec >> "$run/state/launcher.$task.log" 2>&1',
             f"if {py} -c 'pass'; then",
             "  shopt -s execfail",
-            f'  exec {py} "$run/launcher.py" "$run" {name}',
+            f'  exec {" ".join([py, *map(shlex.quote, options)])} "$run/launcher.py" "$run" {name}',
             "fi",
             'printf "launcher interpreter could not start\\n"',
             *failure,

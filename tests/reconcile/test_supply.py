@@ -54,7 +54,7 @@ def seal_args(root):
 def test_started_marker_finds_job_without_second_submission(tmp_path, monkeypatch):
     tree(tmp_path)
     calls = []
-    monkeypatch.setattr(submit, "_run", lambda cmd: calls.append(cmd) or (0, "17\n", ""))
+    monkeypatch.setattr(submit, "_run", lambda cmd, **_: calls.append(cmd) or (0, "17\n", ""))
     monkeypatch.setattr(submit, "_allocation", lambda *args: {})
     monkeypatch.setattr(submit, "_find", lambda *args: ("17", None))
     args = seal_args(tmp_path)
@@ -76,11 +76,11 @@ def test_started_marker_finds_job_without_second_submission(tmp_path, monkeypatc
 def test_unknown_marker_never_resubmits(tmp_path, monkeypatch):
     tree(tmp_path)
     args = seal_args(tmp_path)
-    monkeypatch.setattr(submit, "_run", lambda cmd: (1, "", "lost"))
+    monkeypatch.setattr(submit, "_run", lambda cmd, **_: (1, "", "lost"))
     monkeypatch.setattr(submit, "_find", lambda *args: (None, "not found"))
     ctx = SimpleNamespace(checkpoint=lambda _: None)
     assert submit.submit_seal(args, ctx)["status"] == "unknown"
-    monkeypatch.setattr(submit, "_run", lambda cmd: pytest.fail("must not submit again"))
+    monkeypatch.setattr(submit, "_run", lambda cmd, **_: pytest.fail("must not submit again"))
     assert submit.submit_seal(args, ctx)["status"] == "unknown"
 
 
@@ -123,7 +123,7 @@ def test_supply_job_then_keep_pending(tmp_path, monkeypatch):
     tree(directory)
     (directory / "output" / "file").write_text("one")
     calls = []
-    monkeypatch.setattr(submit, "_run", lambda command: calls.append(command) or (0, "17\n", ""))
+    monkeypatch.setattr(submit, "_run", lambda command, **_: calls.append(command) or (0, "17\n", ""))
     monkeypatch.setattr(submit, "_allocation", lambda *args: {"cpus": 1})
     ctx = SimpleNamespace(checkpoint=lambda _: None)
 

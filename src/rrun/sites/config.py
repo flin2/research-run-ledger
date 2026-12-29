@@ -18,7 +18,7 @@ from rrun.client.transport import SSHStoreTransport, Unreachable, home_ledger_co
 from rrun.codes import LedgerError
 from rrun.common.config import Config, Setting, config_dir, effective_alias, load_config
 from rrun.common.output import ToolError
-from rrun.common.sites import ABSENT, Key, MapOf, Table, _read_error
+from rrun.common.sites import ABSENT, Key, ListOf, MapOf, Table, _read_error
 from rrun.model.ids import is_store_id
 from rrun.sites.project import (
     LedgerBinding,
@@ -48,8 +48,10 @@ CONFIG_KEYS = {
             "home": Key("str", default="local"),
             "path": Key("str", default="$HOME/.local/share/rrun"),
             "ledgers": Key("str", default="$HOME/.local/share/rrun-ledgers"),
+            "new_projects": Key("str", default="default", choices=("default", "own")),
         }
     ),
+    "actor": Table({"tool": ListOf(Table({"name": Key("str"), "session_env": Key("str")}))}),
     "transfer": Table({"command": Key("str_list", default=ABSENT)}),
     "backup": Table(
         {
@@ -118,6 +120,11 @@ def load_ledger_config(env: Mapping[str, str] | None = None) -> Config:
     for group, commands in config.values["notify"].items():
         for name, command in commands.items():
             _check_command(command, path=path, key=f"notify.{group}.{name}")
+
+    for index, tool in enumerate(config.values["actor"]["tool"]):
+        for key, value in tool.items():
+            if not value:
+                _invalid(config, f"actor.tool[{index}].{key}", "must be a nonempty string")
 
     home = config.values["store"]["home"]
     if home != "local":

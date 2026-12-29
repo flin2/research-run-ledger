@@ -44,6 +44,11 @@ class MapOf:
     table: Any
 
 
+@dataclass(frozen=True)
+class ListOf:
+    table: Table
+
+
 @dataclass
 class Site:
     key: str
@@ -52,6 +57,15 @@ class Site:
     ssh: dict[str, Any]
     tables: dict[str, Any]
     sources: dict[str, str]
+    # The further account this view is for, and the users of a site that has several accounts, its own first.
+    account: str | None = None
+    accounts: tuple[str, ...] = ()
+
+
+def claim_arguments(site: Any) -> dict[str, Any]:
+    """What a site session needs to make or check a run root's marker."""
+    shared = {"shared": True} if getattr(site, "accounts", ()) else {}
+    return {"site": site.key, **shared}
 
 
 @dataclass
@@ -203,6 +217,25 @@ def _validate_value(
                 explicit_source=explicit_source,
             )
         return result
+    if isinstance(schema, ListOf):
+        if value is _MISSING:
+            value = []
+            source = "default"
+        if not isinstance(value, list):
+            raise _invalid(path, dotted, "must be a list of tables")
+        sources[dotted] = source
+        return [
+            _validate_value(
+                item,
+                schema.table,
+                path=path,
+                dotted=f"{dotted}[{index}]",
+                sources=sources,
+                explicit=True,
+                explicit_source=explicit_source,
+            )
+            for index, item in enumerate(value)
+        ]
     raise TypeError(f"unsupported schema node at {dotted}: {schema!r}")
 
 

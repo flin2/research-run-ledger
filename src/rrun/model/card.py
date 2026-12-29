@@ -23,6 +23,7 @@ def make_card(
     attempt=None,
     receipt=None,
     snapshot_attempt=None,
+    replaced_by=(),
 ):
     """Capture the saved run and this verified retrieval in a portable document."""
     run = dict(resolved["run"])
@@ -30,6 +31,7 @@ def make_card(
     run["retrieval_state"] = retrieval_state
     headline, reason = run_headline(run)
     submission = resolved["submission"]
+    spec = json.loads(submission["spec_text"] or "{}")
     expectations, unmet = expectations_result(submission["expectations"], [e["path"] for e in entries])
     return {
         "schema": 1,
@@ -73,6 +75,9 @@ def make_card(
         "snapshot_transfer_attempt": snapshot_attempt,
         "snapshot_digest": run["snapshot_digest"],
         "repositories": submission["repositories"],
+        "pins": spec.get("pins", {}),
+        "replaces": spec.get("replaces"),
+        "replaced_by": list(replaced_by),
         "written_at": format_time(),
     }
 

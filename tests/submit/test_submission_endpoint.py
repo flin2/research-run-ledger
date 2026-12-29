@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import sys
 
 import pytest
 
@@ -49,6 +50,15 @@ def test_resolve_storage_uses_endpoint_identity_without_client_home_or_user(monk
     assert reply["result"] == {
         "root": "/endpoint/home/runs",
         "scratch": {"default": f"/endpoint/home/scratch/{user}", "other": f"/endpoint/home/{user}"},
+    }
+    # A resolver may name caches too, and scratch inside the run directory, which stays as written.
+    printed = {"root": "/runs", "scratch": {"default": "${DIR_RUN}/scratch/tmp"}, "cache": {"big": "~/cache"}}
+    command = [sys.executable, "-c", f"print({json.dumps(json.dumps(printed))})"]
+    resolved = resolve_storage({"root": None, "scratch": {}, "resolver": command}, None)
+    assert resolved == {
+        "root": "/runs",
+        "scratch": {"default": "$DIR_RUN/scratch/tmp"},
+        "cache": {"big": "/endpoint/home/cache"},
     }
 
 
@@ -163,7 +173,7 @@ def test_direct_unit_is_recovered_without_starting_it_twice(tmp_path, monkeypatc
     (root / "state" / "submit-intent.json").write_text(json.dumps(intent))
     calls = []
 
-    def fake_command(argv):
+    def fake_command(argv, **_):
         calls.append(argv)
         if argv[0] == "systemd-run":
             return 0, "", ""
@@ -315,10 +325,10 @@ def test_failed_allocation_read_never_resubmits_or_blocks_following_jobs(tmp_pat
     path.write_text(json.dumps(intent))
     original = submit._run
 
-    def failed_reads(argv):
+    def failed_reads(argv, **lock):
         if argv[0] in ("scontrol", "qstat"):
             return 1, "", "read failed"
-        return original(argv)
+        return original(argv, **lock)
 
     monkeypatch.setattr(submit, "_run", failed_reads)
     result = submit_run(args, Context())

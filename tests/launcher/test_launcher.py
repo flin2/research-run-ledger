@@ -5,14 +5,17 @@
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
 
 import pytest
 
+from rrun.codes import LedgerError
 from rrun.drivers._scheduler import parse_receipts
 from rrun.endpoint import launcher
 from rrun.launcher.headers import header
@@ -24,11 +27,13 @@ from rrun.model.parsers.direct import parse_direct_receipts
 def setup(tmp_path, python38):
     run = tmp_path / "run"
     run.mkdir()
-    for name in ("state", "logs", "output", "checkpoint", "snapshot", "scratch"):
+    for name in ("state", "logs", "output", "checkpoint", "snapshot", "scratch", "scratch/tmp"):
         (run / name).mkdir()
+    place = tmp_path / "place"
+    place.mkdir()
     shutil.copyfile(Path(launcher.__file__), run / "launcher.py")
     data = {
-        "schema": 1,
+        "schema": 2,
         "run_id": "project/20261206T0000Z-123456",
         "driver": "slurm",
         "dir_run": str(run),
@@ -36,8 +41,17 @@ def setup(tmp_path, python38):
         "dir_output": str(run / "output"),
         "dir_checkpoint": str(run / "checkpoint"),
         "dir_resume_checkpoint": None,
-        "scratch_place": str(run / "scratch"),
-        "node_scratch": None,
+        "env": {},
+        "scratch": {
+            "kind": "place",
+            "place": str(place),
+            "parent": str(place),
+            "min_free_bytes": None,
+            "quota_free_command": None,
+            "owner": None,
+        },
+        "dir_cache": None,
+        "shared_group": False,
         "process_tracking": "none",
         "term_wait_seconds": 0.3,
         "inline_seal": False,
@@ -51,6 +65,13 @@ def payload(run, python38, text):
     path = run / "snapshot" / "payload"
     path.write_text("#!" + python38 + "\n" + text)
     path.chmod(0o755)
+
+
+def read_env(path):
+    """Read a launcher's record of a payload's variables, one per line and sorted by name."""
+    pairs = [line.split("=", 1) for line in path.read_text(encoding="ascii").splitlines()]
+    assert [name for name, _ in pairs] == sorted(name for name, _ in pairs)
+    return {name: json.loads(value) for name, value in pairs}
 
 
 def launch(run, python38, env):
@@ -70,13 +91,24 @@ def launch(run, python38, env):
 def test_environment_and_receipts(setup, driver, variables, stem):
     run, data, python38 = setup
     data["driver"] = driver
+    data["env"] = {"PATH": "$HOME/bin:/usr/bin", "MARK": "${USER}@${HOME}\nsecond", "ROCR_VISIBLE_DEVICES": "set"}
     write(run / "launch.json", data)
     payload(
         run,
         python38,
         "import os, json\nopen(os.environ['DIR_OUTPUT'] + '/env', 'w').write(json.dumps(dict(os.environ)))\n",
     )
-    proc = launch(run, python38, variables)
+    scheduled = {"CUDA_VISIBLE_DEVICES": "1", "ZE_AFFINITY_MASK": "0", "SLURM_NOTE": "a\udcffb\nc"}
+    others = {
+        "LC_ALL": "C",
+        "TZ": "UTC",
+        "LANG": "C",
+        "PATH": "/submitter",
+        "HOME": "/submitter",
+        "OTHER": "1",
+        "SLURM_JWT": "token",
+    }
+    proc = launch(run, python38, {**others, **scheduled, "ROCR_VISIBLE_DEVICES": "2", **variables})
     out, err = proc.communicate(timeout=5)
     assert proc.returncode == 0, (out, err)
     actual = json.loads((run / "output/env").read_text())
@@ -84,32 +116,41 @@ def test_environment_and_receipts(setup, driver, variables, stem):
     actual.pop("__CF_USER_TEXT_ENCODING", None)
     cleanup = json.loads((run / "state" / ("cleanup." + stem)).read_text())
     assert cleanup["state"] == "pending"
-    assert actual == {
-        "DIR_RUN": str(run),
-        "DIR_SNAPSHOT": str(run / "snapshot"),
-        "DIR_OUTPUT": str(run / "output"),
-        "DIR_SCRATCH": cleanup["scratch_path"],
-        "TMPDIR": cleanup["scratch_path"],
-        "DIR_CHECKPOINT": str(run / "checkpoint"),
-        "DIR_RESUME_CHECKPOINT": "",
-        "RUN_ID": data["run_id"],
-        "RUN_JOB": "main",
-        "RUN_TASK_INDEX": "",
-        "RUN_CPUS": "2",
-        "LC_CTYPE": "C.UTF-8",
-    } or {k: v for k, v in actual.items() if k != "LC_CTYPE"} == {
-        "DIR_RUN": str(run),
-        "DIR_SNAPSHOT": str(run / "snapshot"),
-        "DIR_OUTPUT": str(run / "output"),
-        "DIR_SCRATCH": cleanup["scratch_path"],
-        "TMPDIR": cleanup["scratch_path"],
-        "DIR_CHECKPOINT": str(run / "checkpoint"),
-        "DIR_RESUME_CHECKPOINT": "",
-        "RUN_ID": data["run_id"],
-        "RUN_JOB": "main",
-        "RUN_TASK_INDEX": "",
-        "RUN_CPUS": "2",
-    }
+    account = pwd.getpwuid(os.getuid())
+    # A direct job has no scheduler, so nothing of the session that started it reaches the payload.
+    expected = {} if driver == "direct" else {**scheduled, **variables}
+    expected.update(
+        {
+            "HOME": account.pw_dir,
+            "USER": account.pw_name,
+            "LOGNAME": account.pw_name,
+            "SHELL": account.pw_shell,
+            "PATH": account.pw_dir + "/bin:/usr/bin",
+            "MARK": account.pw_name + "@" + account.pw_dir + "\nsecond",
+            "ROCR_VISIBLE_DEVICES": "set",
+        }
+    )
+    expected.update(
+        {
+            "DIR_RUN": str(run),
+            "DIR_SNAPSHOT": str(run / "snapshot"),
+            "DIR_OUTPUT": str(run / "output"),
+            "DIR_SCRATCH": cleanup["scratch_path"],
+            "TMPDIR": cleanup["scratch_path"],
+            "DIR_CACHE": "",
+            "DIR_CHECKPOINT": str(run / "checkpoint"),
+            "DIR_RESUME_CHECKPOINT": "",
+            "RUN_ID": data["run_id"],
+            "RUN_JOB": "main",
+            "RUN_TASK_INDEX": "",
+            "RUN_CPUS": "2",
+        }
+    )
+    assert os.readlink(run / "scratch/tmp" / stem) == cleanup["scratch_path"]
+    assert read_env(run / "logs" / ("main." + stem + ".env")) == expected
+    # A Python payload adds LC_CTYPE itself where no locale is set.
+    actual.pop("LC_CTYPE", None)
+    assert actual == expected
     paths = list((run / "state").glob("*.*"))
     files = {p.name: p.read_text() for p in paths if p.name.startswith(("exit_status.", "attempt_started."))}
     if driver == "direct":
@@ -149,12 +190,44 @@ def test_term_and_restart(setup):
     assert (run / "state/exit_status.10.r0").read_text() == "143\n"
 
 
+def test_launch_schemas(setup):
+    _, data, _ = setup
+    scratch = data["scratch"]
+    owner = {name: "x" for name in ("machine", "account", "owner", "project", "purpose")}
+    owner["review_after_seconds"] = 60
+    # Schema 2 as new runs write it, with the forms later stages fill in, and schema 1 as earlier runs keep it.
+    later = dict(scratch, kind="run", parent=scratch["place"] + "/project", min_free_bytes=1)
+    later.update(quota_free_command=["quota", ""], owner=owner)
+    earlier = {k: v for k, v in data.items() if k not in ("env", "scratch", "dir_cache", "shared_group")}
+    earlier.update(schema=1, scratch_place=scratch["place"], node_scratch=None)
+    validate(data)
+    validate(dict(data, scratch=later, dir_cache="/cache", shared_group=True, env={"A": "$USER"}))
+    validate(earlier)
+    assert launcher.scratch_location(earlier) == launcher.scratch_location(data) == ("place", scratch["place"])
+    earlier.update(scratch_place=None, node_scratch="/node")
+    assert launcher.scratch_location(earlier) == ("node", "/node")
+    for wrong in (
+        dict(data, unexpected=True),
+        dict(data, dir_output="relative"),
+        dict(earlier, env={}),
+        {k: v for k, v in data.items() if k != "dir_cache"},
+        dict(data, env={"TMPDIR": "/x"}),
+        dict(data, shared_group=None),
+        dict(data, dir_cache="relative"),
+        dict(data, scratch=dict(scratch, extra=None)),
+        dict(data, scratch=dict(scratch, kind="other")),
+        dict(data, scratch=dict(scratch, parent=str(Path(scratch["place"]).parent))),
+        dict(data, scratch=dict(scratch, parent=scratch["place"] + "/../elsewhere")),
+        dict(data, scratch=dict(scratch, min_free_bytes=0)),
+        dict(data, scratch=dict(scratch, quota_free_command=[""])),
+        dict(data, scratch=dict(scratch, owner=dict(owner, review_after_seconds=0))),
+    ):
+        with pytest.raises(LedgerError):
+            validate(wrong)
+
+
 def test_invalid_and_header_failure(setup):
     run, data, python38 = setup
-    with pytest.raises(Exception):
-        validate(dict(data, unexpected=True))
-    with pytest.raises(Exception):
-        validate(dict(data, dir_output="relative"))
     script = header("slurm", python="/missing/python", run_dir=str(run), job_name="main", directives=[])
     proc = subprocess.run(["bash"], input=script, text=True, env={"SLURM_JOB_ID": "123"}, timeout=3)
     assert proc.returncode == 127
@@ -162,6 +235,24 @@ def test_invalid_and_header_failure(setup):
     write(run / "launch.json", data)
     with pytest.raises(FileExistsError):
         write(run / "launch.json", data)
+    # The payload does not start without the record of its variables.
+    payload(run, python38, "import os\nopen(os.environ['DIR_OUTPUT'] + '/started', 'w').close()\n")
+    (run / "logs/main.124.r0.env").write_text("earlier\n")
+    proc = launch(run, python38, {"SLURM_JOB_ID": "124"})
+    proc.communicate(timeout=4)
+    assert proc.returncode == 1 and not (run / "output/started").exists()
+    assert (run / "state/exit_status.124.r0").read_text() == "1\n"
+
+
+def test_payload_that_cannot_start_says_why_in_its_log(setup):
+    run, data, python38 = setup
+    write(run / "launch.json", data)
+    payload(run, "/missing/interpreter", "")
+    proc = launch(run, python38, {"SLURM_JOB_ID": "123"})
+    proc.communicate(timeout=5)
+    assert proc.returncode == 1
+    text = (run / "logs/main.123.r0.err").read_text()
+    assert text.startswith("launcher error: ") and "No such file or directory" in text
 
 
 def test_cleanup_symlink_and_owner(setup, monkeypatch):
@@ -176,24 +267,31 @@ def test_cleanup_symlink_and_owner(setup, monkeypatch):
     owner_path = run / "state/owner"
     owner_path.write_text(json.dumps(owner))
     monkeypatch.setattr(launcher, "_cgroup_evidence", lambda: {"mechanism": "cgroup"})
-    result = launcher._cleanup(str(scratch), owner_path, owner, "cgroup")
-    assert result["state"] == "pending"
-    assert outside.read_text() == "safe"
-    (scratch / "link").unlink()
     if not sys.platform.startswith("linux"):
         pytest.skip("scratch removal needs /proc and cgroups, which only Linux has")
+    owner_path.write_text(json.dumps({"scratch_path": "other"}))
+    assert launcher._cleanup(str(scratch), owner_path, owner, "cgroup")["state"] == "pending"
+    owner_path.write_text(json.dumps(owner))
     assert launcher._cleanup(str(scratch), owner_path, owner, "cgroup")["state"] == "removed"
+    assert outside.read_text() == "safe"
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="scratch removal needs Linux /proc")
 def test_launcher_removes_scratch_below_symlinked_ancestor(setup, monkeypatch):
     run, data, python38 = setup
     alias = run / "alias"
-    alias.symlink_to(run, target_is_directory=True)
-    root = alias / "scratch"
-    data.update(scratch_place=str(root), process_tracking="cgroup")
+    alias.symlink_to(run.parent, target_is_directory=True)
+    root = alias / "place"
+    data["scratch"].update(place=str(root), parent=str(root))
+    data["process_tracking"] = "cgroup"
     write(run / "launch.json", data)
-    payload(run, python38, "import os\nopen(os.path.join(os.environ['DIR_SCRATCH'], 'data'), 'w').write('scratch')\n")
+    # The folder is read-only, like a copy from the snapshot.
+    payload(
+        run,
+        python38,
+        "import os\nos.chdir(os.environ['DIR_SCRATCH'])\nos.mkdir('copy')\n"
+        "open('copy/data', 'w').write('scratch')\nos.chmod('copy', 0o555)\n",
+    )
     monkeypatch.setenv("SLURM_JOB_ID", "123")
     monkeypatch.setattr(launcher, "_cgroup_evidence", lambda: {"mechanism": "cgroup"})
     mounts_inside = launcher._mounts_inside
@@ -561,3 +659,114 @@ def test_copied_launcher_inline_seal(setup):
     assert proc.returncode == 0, (out, err)
     assert json.loads((run / "state/seal.1.json").read_text())["expectations"] == "met"
     assert (run / "state/exit_status.103.r0").read_text() == "0\n"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="scratch removal needs Linux /proc")
+@pytest.mark.parametrize("kind", ["run", "place", "node"])
+def test_mount_inside_scratch_stops_removal_at_job_end(setup, tmp_path, monkeypatch, kind):
+    run, data, python38 = setup
+    if kind == "run":
+        place = parent = run / "scratch" / "tmp"
+    else:
+        place = tmp_path / ("place" if kind == "place" else "node/scratch")
+        parent = place / "project"
+    data["scratch"].update(kind=kind, place=str(place), parent=str(parent))
+    data["process_tracking"] = "cgroup"
+    write(run / "launch.json", data)
+    payload(run, python38, "pass\n")
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.setattr(launcher, "_cgroup_evidence", lambda: {"mechanism": "cgroup"})
+    monkeypatch.setattr(launcher, "_mounts_inside", lambda path: True)
+    assert launcher.run(str(run), "main") == 0
+    receipt = json.loads((run / "state/cleanup.123.r0").read_text())
+    scratch = Path(receipt["scratch_path"])
+    assert receipt["state"] == "pending" and scratch.parent == parent and scratch.is_dir()
+    link = run / "scratch/tmp/123.r0"
+    assert link.resolve() == scratch.resolve()
+    assert link.is_symlink() == (kind != "run")
+    if kind == "node":
+        # The folders that the launcher made for the node's place are private.
+        assert {stat.S_IMODE(folder.stat().st_mode) for folder in (place.parent, place, parent)} == {0o700}
+
+
+@pytest.mark.parametrize("kind", ["run", "place", "node"])
+def test_payload_handles_scratch_as_a_folder(setup, tmp_path, kind):
+    run, data, python38 = setup
+    if kind != "run":
+        place = tmp_path / ("place" if kind == "place" else "node/scratch")
+        data["scratch"].update(kind=kind, place=str(place), parent=str(place / "project"))
+    else:
+        data["scratch"].update(kind=kind, place=str(run / "scratch/tmp"), parent=str(run / "scratch/tmp"))
+    write(run / "launch.json", data)
+    path = run / "snapshot" / "payload"
+    path.write_text(
+        '#!/bin/bash\nset -e\necho result > "$DIR_SCRATCH/result.csv"\n'
+        'find "$DIR_SCRATCH" -name "*.csv" -exec cp {} "$DIR_OUTPUT/" \\;\n'
+        'tar -cPf "$DIR_CHECKPOINT/work.tar" "$DIR_SCRATCH"\n'
+        'tar -tPf "$DIR_CHECKPOINT/work.tar" > "$DIR_OUTPUT/listing"\n'
+        'mv "$DIR_SCRATCH" "$DIR_OUTPUT/work"\n'
+    )
+    path.chmod(0o755)
+    proc = launch(run, python38, {"SLURM_JOB_ID": "123"})
+    out, err = proc.communicate(timeout=10)
+    assert proc.returncode == 0, (out, err)
+    output = run / "output"
+    assert (output / "result.csv").read_text() == "result\n"
+    assert any(line.endswith("/result.csv") for line in (output / "listing").read_text().splitlines())
+    assert not (output / "work").is_symlink() and (output / "work/result.csv").read_text() == "result\n"
+
+
+@pytest.mark.parametrize("case", ["place", "node", "linked"])
+def test_scratch_that_cannot_be_made_is_not_created(setup, tmp_path, case):
+    run, data, python38 = setup
+    (tmp_path / "file").write_text("not a folder")
+    if case == "place":
+        # A shared place must exist already.
+        place = tmp_path / "absent"
+    elif case == "node":
+        place = tmp_path / "file" / "scratch"
+    else:
+        # A node's place may be a link only when root owns the link.
+        place = tmp_path / "linked"
+        place.symlink_to(tmp_path / "place", target_is_directory=True)
+    data["scratch"].update(kind="place" if case == "place" else "node", place=str(place), parent=str(place / "project"))
+    write(run / "launch.json", data)
+    payload(run, python38, "import os\nopen(os.environ['DIR_OUTPUT'] + '/started', 'w').close()\n")
+    proc = launch(run, python38, {"SLURM_JOB_ID": "123"})
+    out, _ = proc.communicate(timeout=5)
+    if case == "linked" and os.geteuid() == 0:
+        pytest.skip("root owns the link")
+    assert proc.returncode == 1 and not (run / "output/started").exists() and b"launcher error" in out
+    receipt = json.loads((run / "state/cleanup.123.r0").read_text())
+    assert receipt["state"] == "not_created" and receipt["scratch_path"] is None
+    assert str(place) in receipt["reason"]
+    assert receipt["reason"] in (run / "logs/main.123.r0.err").read_text()
+    assert (run / "state/exit_status.123.r0").read_text() == "1\n"
+
+
+@pytest.mark.parametrize(
+    ("needed", "quota", "reason"),
+    [
+        (1 << 80, None, "no_space: "),
+        (1, "print(0)", "no_space: "),
+        (1, "print('unlimited')", None),
+        (1, "import sys; print(10**18 if sys.argv[1] else 0)", None),
+        (1, "raise SystemExit(3)", "quota command failed with status 3"),
+        (1, "print('about 5G')", "quota command failed with status 0"),
+    ],
+)
+def test_floor_and_quota_command(setup, needed, quota, reason):
+    run, data, python38 = setup
+    command = None if quota is None else [sys.executable, "-c", quota]
+    data["scratch"].update(min_free_bytes=needed, quota_free_command=command)
+    write(run / "launch.json", data)
+    payload(run, python38, "pass\n")
+    proc = launch(run, python38, {"SLURM_JOB_ID": "123"})
+    proc.communicate(timeout=10)
+    receipt = json.loads((run / "state/cleanup.123.r0").read_text())
+    if reason is None:
+        assert proc.returncode == 0 and receipt["state"] == "pending"
+    else:
+        assert proc.returncode == 1 and receipt["state"] == "not_created" and reason in receipt["reason"]
+        assert not list((run / "logs").glob("*.out"))
+        assert reason in (run / "logs/main.123.r0.err").read_text()

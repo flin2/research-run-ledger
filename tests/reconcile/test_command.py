@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 import json
 import os
+import shutil
 import sys
 
 import pytest
@@ -20,6 +21,7 @@ from rrun.commands import admin, inspect, observe, reconcile, wait
 from rrun.common.transport import LocalProcessTransport
 from rrun.endpoint import reconcile as endpoint
 from rrun.store import Store
+from submit.test_integration import prepared  # noqa: F401
 
 
 @pytest.mark.parametrize("command", ["reconcile", "wait", "cancel", "usage"])
@@ -110,6 +112,28 @@ def test_site_direct_seal_and_second_reconcile(tmp_path, monkeypatch):
     assert len(opened) == 2
 
 
+def test_run_whose_folder_was_removed_does_not_stop_the_others(prepared, capsys):  # noqa: F811
+    _, scheduler, base = prepared
+    runs = {}
+    for _ in range(2):
+        assert main(["submit", "submit.toml", "--json"]) == 0
+        submitted = json.loads(capsys.readouterr().out)["result"]
+        scheduler.wait("slurm", submitted["jobs"][0]["id"], "COMPLETED")
+        runs[submitted["run_id"]] = submitted["run_directory"]
+    missing, other = sorted(runs)
+    shutil.rmtree(runs[missing])
+    for recorded in (1, 0):
+        assert main(["reconcile", "--site", "test", "--json"]) == 6
+        site = json.loads(capsys.readouterr().out)["result"]["sites"]["test"]
+        assert not site["checked"] and f"run {missing}: " in site["reason"] and other not in site["reason"]
+        rows = {row["run_id"]: row for row in site["runs"]}
+        assert rows.keys() == runs.keys() and rows[missing]["error"] in site["reason"]
+        assert "error" not in rows[other] and len(rows[other]["seals_recorded"]) == recorded
+    with Store(base / "store") as store:
+        facts = dict(store.connection.execute("SELECT run_id, outputs_state FROM runs").fetchall())
+    assert facts == {missing: "open", other: "sealed"}
+
+
 def test_unreachable_site_is_incomplete(tmp_path, monkeypatch, capsys):
     from rrun.cli import main
     from rrun.commands import admin
@@ -162,6 +186,19 @@ def test_inspection_precedes_observation_writes_and_lost_lease_stops_recovery(tm
     assert "lease expired" in result["sites"]["cluster1"]["reason"]
     with Store(store_path) as store:
         assert store.connection.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+
+
+def test_unknown_kind_of_scratch_records_no_target(monkeypatch):
+    receipt = {"schema": 1, "state": "removed", "scratch_path": "/local/proj/rrun-1", "reason": "gone"}
+    written = []
+    client = SimpleNamespace(write=lambda op, args: written.append(args["kind"]) or {"ok": True, "result": None})
+    run = {"run": {"run_id": "proj/run", "account": "alice"}}
+    # launch.json cannot be read the first time, as after a stale file handle.
+    for node_local, expected in ((None, []), (True, ["node_local_scratch"])):
+        inspected = {"cleanup": [{"attempt": "1.r0", "receipt": receipt}], "node_local": node_local}
+        row = {"scratch": []}
+        reconcile._recover_targets(client, None, run, inspected, None, SimpleNamespace(name="slurm"), "holder", 10, row)
+        assert row["scratch"][0]["state"] == "removed" and written == expected
 
 
 def test_reopened_run_supplies_new_receipt(tmp_path, monkeypatch):

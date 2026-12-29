@@ -77,6 +77,12 @@ def run_launched(
     )
 
 
+def patch_launcher(path: str | os.PathLike[str], code: str) -> None:
+    """Add test code to a run's own copy of the launcher, which its jobs start, to run before its main function."""
+    path, start = Path(path), 'if __name__ == "__main__":'
+    path.write_text(path.read_text().replace(start, code + "\n\n\n" + start))
+
+
 def checkpoint_target(args: Sequence[str]) -> int:
     """Exercise an abrupt checkpoint with observable cleanup side effects."""
     from rrun.common.checkpoints import checkpoint

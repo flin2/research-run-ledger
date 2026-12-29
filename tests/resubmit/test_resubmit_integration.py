@@ -4,10 +4,16 @@
 
 import json
 from pathlib import Path
+import sys
+import tomllib
 
+import pytest
+
+from clean.test_clean_integration import as_written_by_0_2_0
 from rrun.cli import main
 from rrun.store import Store
 from submit.test_integration import git, prepared  # noqa: F401
+from support.sites import write_site
 
 
 def test_inline_retry_supersedes_seal(prepared, capsys):  # noqa: F811
@@ -59,6 +65,83 @@ def test_inline_retry_supersedes_seal(prepared, capsys):  # noqa: F811
             ).fetchone()[0]
             == 2
         )
+
+
+@pytest.mark.parametrize("schema", [1, 2])
+def test_retry_uses_its_own_resources(prepared, capsys, tool_env, schema):  # noqa: F811
+    repo, scheduler, tmp = prepared
+    storage = {"root": str(tmp / "root"), "scratch": {"default": str(tmp / "scratch")}, "machine": "cluster1"}
+    write_site(tool_env, "test", python=sys.executable, tables={"scheduler": {"driver": "slurm"}, "storage": storage})
+    (repo / "submit.toml").write_text(
+        'kind="validation"\nentrypoint="run.sh"\n[resources]\ncpus=2\nwalltime="01:00:00"\n'
+    )
+    (repo / "run.sh").write_text(
+        '#!/bin/bash\necho "$RUN_CPUS"\ncat "$DIR_SCRATCH/.scratch-owner.toml" || true\nexit 1\n'
+    )
+    git(repo, "commit", "-qam", "report resources")
+    assert main(["submit", "submit.toml", "--json"]) == 0
+    submitted = json.loads(capsys.readouterr().out)["result"]
+    run_dir = Path(submitted["run_directory"])
+    scheduler.wait("slurm", submitted["jobs"][0]["id"], "FAILED")
+    assert main(["reconcile", "--site", "test", "--json"]) == 0
+    capsys.readouterr()
+    if schema == 1:
+        as_written_by_0_2_0(run_dir, launcher=None)
+    override = ["--resource", "cpus=8", "--resource", "walltime=10-00:00:00"]
+    assert main(["resubmit", submitted["run_id"], "--failed", *override, "--json"]) == 0
+    retry = json.loads(capsys.readouterr().out)["result"]["retry_jobs"][0]
+    scheduler.wait("slurm", retry["id"], "FAILED")
+    first, second = (
+        (run_dir / "logs" / f"main.{job['id']}.r0.out").read_text().split("\n", 1)
+        for job in (submitted["jobs"][0], retry)
+    )
+    assert first[0] == "2"
+    (script,) = (row["script"] for row in scheduler.rows("slurm") if row["id"] == int(retry["id"]))
+    if schema == 1:
+        # The script stays the one that 0.2.0 would freeze, so that a batch it left unfinished can be resumed.
+        assert second == ["2", ""] and "-X" not in Path(script).read_text()
+        return
+    assert second[0] == "8"
+    for text, days in ((first[1], (7, 8)), (second[1], (17,))):
+        record = tomllib.loads(text)
+        assert (record["review_on"] - record["created"]).days in days
+
+
+def test_node_choice_reaches_the_job_and_its_retries(prepared, capsys):  # noqa: F811
+    repo, scheduler, _tmp = prepared
+    (repo / "submit.toml").write_text(
+        'kind="validation"\nentrypoint="run.sh"\n[resources]\nexclude_nodes="node-17"\n'
+        '[[job]]\nname="map"\narray="0-0"\nresources={only_nodes="node-[01-02]"}\n'
+    )
+    (repo / "run.sh").write_text('#!/bin/bash\nmkdir "$DIR_RUN/output/1" || mkdir "$DIR_RUN/output/2"\nexit 1\n')
+    git(repo, "add", "submit.toml", "run.sh")
+    git(repo, "commit", "-qm", "fail twice")
+
+    def node_directives(job):
+        (row,) = (row for row in scheduler.rows("slurm") if row["id"] == int(job["id"]))
+        script = Path(row["script"]).read_text()
+        return [line for line in script.splitlines() if "--exclude=" in line or "--nodelist=" in line]
+
+    def finish(seal):
+        scheduler.wait("slurm", seal["id"], "COMPLETED")
+        assert main(["reconcile", "--site", "test", "--json"]) == 0
+        capsys.readouterr()
+
+    assert main(["submit", "submit.toml", "--json"]) == 0
+    submitted = json.loads(capsys.readouterr().out)["result"]
+    run = submitted["run_id"]
+    kept = ["#SBATCH --exclude=node-17", "#SBATCH --nodelist=node-[01-02]"]
+    assert node_directives(submitted["jobs"][0]) == kept and node_directives(submitted["seal_job"]) == []
+    finish(submitted["seal_job"])
+    for override, expected in (
+        ([], kept),
+        (["--resource", "exclude_nodes=node-18,node-19"], ["#SBATCH --exclude=node-18,node-19", kept[1]]),
+    ):
+        assert main(["resubmit", run, "--failed", *override, "--json"]) == 0
+        retried = json.loads(capsys.readouterr().out)["result"]
+        assert node_directives(retried["retry_jobs"][0]) == expected
+        assert node_directives(retried["seal_job"]) == []
+        finish(retried["seal_job"])
 
 
 def test_rejected_retry_can_reconcile_and_register_next_batch(prepared, capsys, monkeypatch):  # noqa: F811

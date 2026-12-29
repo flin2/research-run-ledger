@@ -3,12 +3,13 @@
 """Saved-state run inspection operations."""
 
 from datetime import timedelta
+import json
 from pathlib import Path
 from typing import Any
 
 from rrun.common.output import decode_cursor, encode_cursor, list_result
 from rrun.store.handlers.headline import run_facts
-from rrun.store.queries import inspection_run, inspection_runs_page, run_headline, saved_runs
+from rrun.store.queries import inspection_run, inspection_runs_page, replaced_by, run_headline, saved_runs
 from rrun.store.schema import format_time, parse_time
 
 
@@ -68,6 +69,7 @@ def list_runs(ctx: Any, args: dict) -> dict:
     if after is not None and (len(after) != 2 or any(not isinstance(v, str) for v in after)):
         raise ValueError("invalid cursor")
     rows = inspection_runs_page(ctx.connection, args, cutoff, stuck_cutoff, after, limit)
+    replaced = replaced_by(ctx.connection, rows)
     items = []
     for row in rows:
         state, reason = run_headline(row)
@@ -83,6 +85,7 @@ def list_runs(ctx: Any, args: dict) -> dict:
                 "suggest_clean_after_days": row["suggest_clean_after_days"],
                 "registered_at": row["registered_at"],
                 "stuck": bool(row["stuck"]),
+                "replaced_by": replaced[row["run_id"]],
             }
         )
     return _result_page(items, limit, "runs.list", lambda row: [row["registered_at"], row["run_id"]])
@@ -132,6 +135,8 @@ def show(ctx: Any, args: dict) -> dict:
     blockers.append(
         {"blocker": "manifest_off_disk_unconfirmed", "state": None, "note": "not evaluated until store-ops (R3)"}
     )
+    saved = db.execute("SELECT spec_text FROM run_specs WHERE run_id=?", (run_id,)).fetchone()
+    spec = {} if saved is None else json.loads(saved["spec_text"])
     next_command = (
         "rrun reconcile "
         if state in ("queued", "running", "sealing", "unknown")
@@ -166,6 +171,9 @@ def show(ctx: Any, args: dict) -> dict:
         "retrieval": retrieval,
         "cleanup_blockers": blockers,
         "pin": dict(pin) if pin else None,
+        "pins": spec.get("pins", {}),
+        "replaces": spec.get("replaces"),
+        "replaced_by": replaced_by(db, [row])[run_id],
         "notes": rows("SELECT * FROM notes WHERE run_id=? ORDER BY note_id"),
         "next": next_command,
     }
@@ -228,7 +236,6 @@ def events(ctx: Any, args: dict) -> dict:
 
 def manifest(ctx: Any, args: dict) -> dict:
     import gzip
-    import json
 
     if set(args) - {"handle", "limit", "cursor"}:
         raise ValueError("unknown run.manifest argument")

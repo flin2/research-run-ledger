@@ -253,6 +253,11 @@ def test_exec_in_slurm(action_site, scheduler, tmp_path, array):
 def test_site_compute_job(action_site, scheduler, driver):
     setup, invoke, path, root, _ = action_site
     setup(driver)
+    node, cache = root.parent / "node" / "disk", root / "cache"
+    cache.mkdir()
+    with (root.parent / "config/rrun/sites/cluster1.toml").open("a") as profile:
+        profile.write(f'inside = "$DIR_RUN/scratch/tmp"\n[storage.cache]\nbig = "{cache}"\n')
+        profile.write(f'[capabilities]\nnode_scratch = "{node}"\n')
     parent = root / ".rrun-check"
     parent.mkdir(mode=0o700)
     sibling = parent / "existing"
@@ -261,6 +266,10 @@ def test_site_compute_job(action_site, scheduler, driver):
     checks = {check["name"]: check for check in result["checks"]}
     assert checks["compute.interpreter"]["ok"]
     assert checks["compute.storage.shared"]["ok"]
+    # A cache is probed like scratch, scratch inside the run directory not at all, and a missing node place is made.
+    assert checks["storage.cache.big"]["ok"] and checks["compute.storage.cache.big"]["ok"]
+    assert not any("inside" in name for name in checks)
+    assert checks["compute.node_scratch"]["ok"] and node.stat().st_mode & 0o777 == 0o700
     assert list(parent.iterdir()) == [sibling]
     rows = scheduler.rows(driver)
     assert len(rows) == 1

@@ -128,6 +128,7 @@ _COMPUTE_CHECK = """\
 import json
 import os
 from pathlib import Path
+import pwd
 import sys
 import tempfile
 
@@ -139,14 +140,21 @@ if sys.version_info < (3, 8):
 checks = [{"name": "compute.interpreter", "ok": True, "value": {
     "version": sys.version.split()[0], "path": sys.executable}, "fix": None}]
 places = json.loads((directory / "places.json").read_text(encoding="utf-8"))
+os.environ.setdefault("USER", pwd.getpwuid(os.geteuid()).pw_name)
 for name, path in places.items():
     path = os.path.expanduser(os.path.expandvars(path))
     fix = None
     error = None
     try:
+        if name == "compute.node_scratch":
+            import launcher
+
+            if "$" in path:
+                raise ValueError("node scratch may use only $HOME and $USER")
+            launcher.make_node_place(os.path.normpath(path))
         with tempfile.TemporaryFile(dir=path):
             pass
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         error = str(exc)
         fix = "check the scratch path and write access from compute nodes"
     checks.append({"name": name, "ok": error is None, "value": {"path": path, "error": error}, "fix": fix})
@@ -170,6 +178,7 @@ def _write_probe(directory, args, python):
     )
     (directory / "state").mkdir()
     (directory / "probe.py").write_text(_COMPUTE_CHECK, encoding="utf-8")
+    (directory / "launcher.py").write_text(args["launcher"], encoding="utf-8")
     (directory / "places.json").write_text(json.dumps(args["places"]), encoding="utf-8")
     directives = args["directives"]
     if any("\n" in line or "\r" in line for line in directives):
@@ -260,7 +269,10 @@ def check_job(args, ctx):
     root = Path(args["root"])
     if not re.fullmatch(r"[0-9a-f]{32}", check_id) or not root.is_absolute():
         raise ValueError("invalid site check ID or storage root")
-    parent = root / ".rrun-check"
+    folder = args.get("folder", ".rrun-check")
+    if re.fullmatch(r"\.rrun-check(\.[A-Za-z0-9_.-]+)?", folder) is None:
+        raise ValueError("invalid site check folder")
+    parent = root / folder
     directory = parent / check_id
     deadline = time.monotonic() + 120
     if ctx.deadline is not None:

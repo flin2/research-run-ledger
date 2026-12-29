@@ -117,8 +117,8 @@ class Scheduler:
             time.sleep(0.02)
         raise TimeoutError(f"job {job} did not reach {state}: {matches}")
 
-    def kill_walltime(self, job):
-        """Kill a running allocation and retain terminal TIMEOUT accounting."""
+    def kill_walltime(self, job, state="TIMEOUT"):
+        """Kill a running allocation and retain its accounting, terminal for the walltime or in another state."""
         import fcntl
         import json
 
@@ -129,7 +129,7 @@ class Scheduler:
                 row = json.loads(path.read_text())
                 if row["id"] == int(job) and row["state"] == "RUNNING":
                     os.killpg(row["pid"], signal.SIGKILL)
-                    row.update(state="TIMEOUT", end=time.time(), sig=signal.SIGKILL)
+                    row.update(state=state, end=time.time(), sig=signal.SIGKILL)
                     temp = path.with_suffix(".timeout.tmp")
                     temp.write_text(json.dumps(row))
                     os.replace(temp, path)

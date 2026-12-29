@@ -47,6 +47,14 @@ class Project:
     expect: Tuple[str, ...]
     root: Path
     ledger: LedgerBinding | None = None
+    # The central ledger was chosen in the file; ledger stays None, as without a choice.
+    default_ledger: bool = False
+    scratch: str | None = None
+    cache: str | None = None
+    min_free: str | None = None
+
+
+_STORAGE_DEFAULTS = ("scratch", "cache", "min_free")
 
 
 def _error(path: Path, key: str, reason: str) -> None:
@@ -111,8 +119,13 @@ def _render_project(project: Project) -> str:
         lines.append("site = {}".format(_toml_value(project.site)))
     lines.append("retrieval_root = {}".format(_toml_value(project.retrieval_root)))
     lines.append("expect = {}".format(_toml_value(project.expect)))
+    for name in _STORAGE_DEFAULTS:
+        if getattr(project, name) is not None:
+            lines.append("{} = {}".format(name, _toml_value(getattr(project, name))))
     if project.ledger is not None:
         lines.extend(["", "[ledger]", *_binding_lines(project.ledger)])
+    elif project.default_ledger:
+        lines.extend(["", "[ledger]", 'name = "default"'])
     return "\n".join(lines) + "\n"
 
 
@@ -180,7 +193,7 @@ def read_project(path: Any) -> Project:
     if not isinstance(defaults, dict):
         _error(file_path, "defaults", "must be a table")
     for name in defaults:
-        if name not in {"site", "retrieval_root", "expect"}:
+        if name not in {"site", "retrieval_root", "expect", *_STORAGE_DEFAULTS}:
             _error(file_path, "defaults." + name, "unknown key")
     site = defaults.get("site")
     if site is not None and (not isinstance(site, str) or not site):
@@ -198,7 +211,12 @@ def read_project(path: Any) -> Project:
                 "defaults.expect[{}]".format(index),
                 "must be a relative glob without '..'",
             )
+    storage = {name: defaults.get(name) for name in _STORAGE_DEFAULTS}
+    for name, value in storage.items():
+        if value is not None and (not isinstance(value, str) or not value):
+            _error(file_path, "defaults." + name, "must be a nonempty string when given")
     ledger = None
+    default_ledger = False
     if "ledger" in data:
         binding = data["ledger"]
         if not isinstance(binding, dict):
@@ -206,11 +224,18 @@ def read_project(path: Any) -> Project:
         for name in binding:
             if name not in {"name", "id", "path"}:
                 _error(file_path, "ledger." + name, "unknown key")
-        ledger = _parse_binding(file_path, binding)
+        if binding.get("name") == "default":
+            for name in ("id", "path"):
+                if name in binding:
+                    _error(file_path, "ledger." + name, "is not allowed with the name 'default'")
+            default_ledger = True
+        else:
+            ledger = _parse_binding(file_path, binding)
     root = file_path.parent
     if not legacy and root.name == ".rrun":
         root = root.parent
-    return Project(key, project_id, site, retrieval_root, tuple(expectations), root.resolve(), ledger)
+    expect = tuple(expectations)
+    return Project(key, project_id, site, retrieval_root, expect, root.resolve(), ledger, default_ledger, **storage)
 
 
 def _parse_binding(file_path: Path, binding: dict[str, Any]) -> LedgerBinding:
@@ -239,8 +264,18 @@ def remembered_binding(state: Path, project: Project) -> LedgerBinding | None:
     return _parse_binding(file, binding)
 
 
+def _left_ledgers(state: Path, project: Project) -> set[str]:
+    """Read the IDs of the ledgers that this workstation took the project away from."""
+    try:
+        return set((state / "bound" / (project.id + ".left")).read_text(encoding="utf-8").split())
+    except FileNotFoundError:
+        return set()
+
+
 def remember_binding(state: Path, project: Project, binding: LedgerBinding) -> None:
-    """Keep a durable copy of a validated binding without modifying the checkout."""
+    """Keep a durable copy of a validated binding, unless this workstation has left that ledger."""
+    if binding.id in _left_ledgers(state, project):
+        return
     file = state / "bound" / project.id
     data = "\n".join(_binding_lines(binding)) + "\n"
     try:
@@ -252,8 +287,26 @@ def remember_binding(state: Path, project: Project, binding: LedgerBinding) -> N
     atomic_text(file, data)
 
 
-def forget_binding(state: Path, project: Project) -> None:
+def choose_binding(state: Path, project: Project, binding: LedgerBinding | None) -> None:
+    """Remember a choice made on this workstation, so that an older checkout, by being read, does not undo it.
+
+    The project is as it was before the choice.
+    """
     file = state / "bound" / project.id
+    try:
+        remembered = remembered_binding(state, project)
+    except LedgerError:
+        remembered = None
+    left = _left_ledgers(state, project)
+    now = left | {item.id for item in (project.ledger, remembered) if item is not None}
+    if binding is not None:
+        now.discard(binding.id)
+    if now != left:
+        ensure_directory(file.parent)
+        atomic_text(file.with_name(project.id + ".left"), "".join(item + "\n" for item in sorted(now)))
+    if binding is not None:
+        remember_binding(state, project, binding)
+        return
     try:
         file.unlink()
     except FileNotFoundError:
@@ -267,6 +320,7 @@ def init_project(
     site: Optional[str] = None,
     retrieval_root: Optional[str] = None,
     expect: Optional[Tuple[str, ...]] = None,
+    default_ledger: bool = False,
 ) -> Project:
     """Write a new tracked project file with a generated unique project ID."""
     root = Path(repo_root).resolve()
@@ -291,7 +345,9 @@ def init_project(
             raise ValueError("expect[{}] must be a string".format(index))
         if not _is_relative_setting(pattern):
             raise ValueError("expect[{}] must be a relative glob without '..'".format(index))
-    project = Project(chosen_key, new_project_id(), site, chosen_root, chosen_expect, root)
+    project = Project(
+        chosen_key, new_project_id(), site, chosen_root, chosen_expect, root, default_ledger=default_ledger
+    )
     _create_project_file(project)
     return project
 
@@ -325,13 +381,13 @@ def rewrite_project_key(project: Project, key: str) -> Project:
     return _rewrite_project(replace(project, key=validate_project_key(key)))
 
 
-def rewrite_project_binding(project: Project, binding: LedgerBinding | None) -> Project:
-    """Write the binding, preserving the project's ID and defaults."""
-    if project.ledger == binding:
+def rewrite_project_binding(project: Project, binding: LedgerBinding | None, *, default_ledger=False) -> Project:
+    """Write the ledger choice, preserving the project's ID and defaults."""
+    if (project.ledger, project.default_ledger) == (binding, default_ledger):
         return project
     if find_project(project.root) != project:
         raise LedgerError("project_file_invalid", "the project file changed while updating its ledger")
-    return _rewrite_project(replace(project, ledger=binding))
+    return _rewrite_project(replace(project, ledger=binding, default_ledger=default_ledger))
 
 
 def _rewrite_project(updated: Project) -> Project:

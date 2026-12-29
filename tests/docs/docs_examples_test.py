@@ -18,7 +18,12 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "docs" / "examples"
 
 @pytest.mark.parametrize(
     "key, driver",
-    [("example-cluster", "slurm"), ("example-torque", "torque"), ("example-workstation", "direct")],
+    [
+        ("example-accounts", "slurm"),
+        ("example-cluster", "slurm"),
+        ("example-torque", "torque"),
+        ("example-workstation", "direct"),
+    ],
 )
 def test_example_site(tool_env, key, driver):
     sites = config_dir(tool_env) / "sites"
@@ -27,6 +32,16 @@ def test_example_site(tool_env, key, driver):
 
     site = load_site_file(key, config=load_ledger_config(tool_env))
     assert load_driver(site.tables["scheduler"]["driver"]).name == driver
+
+
+def test_example_further_account(tool_env):
+    sites = config_dir(tool_env) / "sites"
+    sites.mkdir(parents=True)
+    shutil.copyfile(EXAMPLES / "sites" / "example-accounts.toml", sites / "example-accounts.toml")
+
+    site = load_site_file("example-accounts", config=load_ledger_config(tool_env), account="bob")
+    assert site.accounts == ("alice", "bob") and site.ssh["alias"] == "example-bob"
+    assert site.tables["submit"]["defaults"]["partition"] == "shared"
 
 
 @pytest.mark.parametrize(

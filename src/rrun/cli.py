@@ -19,9 +19,9 @@ from rrun.common.runner import ToolArgumentParser, run
 
 def _options(parser: ToolArgumentParser) -> None:
     parser.formatter_class = argparse.RawDescriptionHelpFormatter
-    parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    parser.add_argument("--actor", default=argparse.SUPPRESS)
-    parser.add_argument("--ledger", metavar="NAME", default=argparse.SUPPRESS)
+    parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print one JSON envelope")
+    parser.add_argument("--actor", default=argparse.SUPPRESS, help="who is calling, as tool=NAME,session=ID")
+    parser.add_argument("--ledger", metavar="NAME", default=argparse.SUPPRESS, help="select default, NAME or NAME-ID")
 
 
 def _parser() -> ToolArgumentParser:
@@ -49,7 +49,11 @@ def _parser() -> ToolArgumentParser:
     serve.set_defaults(handler=admin.serve, renderer=render_result)
     for group, entries in {
         "project": (
-            ("init", admin.project_init, "rrun project init --key example-project --site example-cluster"),
+            (
+                "init",
+                admin.project_init,
+                "rrun project init --key example-project --site example-cluster\nrrun project init --join ..",
+            ),
             ("show", admin.project_show, "rrun project show"),
         ),
         "site": (
@@ -78,10 +82,15 @@ def _parser() -> ToolArgumentParser:
             if group == "project" and name == "init":
                 child.add_argument("--key")
                 child.add_argument("--site")
+                choice = child.add_mutually_exclusive_group()
+                choice.add_argument("--own-ledger", action="store_true", help="give the project its own ledger")
+                choice.add_argument("--join", metavar="LEDGER", help="join a managed ledger or another project by path")
+                choice.add_argument("--default-ledger", action="store_true", help="choose the central default ledger")
             elif group == "site" and name in {"show", "check"}:
-                child.add_argument("site")
+                child.add_argument("site", help="key of the site file")
                 if name == "check":
-                    child.add_argument("--job", action="store_true")
+                    child.add_argument("--job", action="store_true", help="also check from a short job on a node")
+                    child.add_argument("--account", help="check one of the site's accounts instead of all of them")
             elif group == "config":
                 child.add_argument("--site")
             elif group == "repair" and name == "not-needed":

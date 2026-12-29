@@ -80,12 +80,12 @@ def _value_at(values: dict[str, Any], dotted: str) -> Any:
 
 
 def _declared_paths(schema: Mapping[str, Any], prefix: str = "") -> list[str]:
-    from .sites import Key, MapOf, Table
+    from .sites import Key, ListOf, MapOf, Table
 
     result: list[str] = []
     for name, node in schema.items():
         dotted = f"{prefix}.{name}" if prefix else name
-        if isinstance(node, Key):
+        if isinstance(node, (Key, ListOf)):
             result.append(dotted)
         elif isinstance(node, Table):
             result.extend(_declared_paths(node.keys, dotted))
@@ -132,7 +132,8 @@ def load_config(
 
 
 def effective_alias(site: Any, config: Config) -> Setting:
-    if site.key in config.aliases:
+    # A workstation's own alias is for the site's own account; a further account's alias comes from the site file.
+    if site.key in config.aliases and getattr(site, "account", None) is None:
         return Setting(config.aliases[site.key], "config.toml")
     if site.sources.get("ssh.alias") == "site file":
         return Setting(site.ssh["alias"], "site file")

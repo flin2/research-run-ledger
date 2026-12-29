@@ -128,13 +128,12 @@ def _existing_card(path, expected):
 def fetch(args):
     """Retrieve the current seal and record it only after verified publication."""
     from contextlib import nullcontext
-    import fnmatch
 
     import rrun.endpoint as endpoint
     from rrun.commands.admin import _result, build_client
     from rrun.common.config import effective_alias
     from rrun.common.output import ToolError, stamp_observed
-    from rrun.common.session import endpoint_modules, open_site_session
+    from rrun.common.session import endpoint_modules, host_matches, open_site_session
     from rrun.endpoint import manifest
     from rrun.model.card import card_bytes, make_card, write_exclusive
     from rrun.mover.builtin import retrieve
@@ -163,7 +162,7 @@ def fetch(args):
         )
     number, digest = run["current_seal_number"], run["current_seal_digest"]
     entries = _manifest(client, run["run_id"], digest)
-    site = load_site_file(run["site_key"], config=config)
+    site = load_site_file(run["site_key"], config=config, account=run["account"])
     selected, selection_digest, size, mover = checked_selection(entries, args.only, site, config)
     kind = "partial" if args.only is not None else "complete"
     rest = (args.rest or "on_site") if kind == "partial" else None
@@ -182,10 +181,8 @@ def fetch(args):
         "transfer_receipt": None,
         "problems": [],
     }
-    snapshot_attempt = None
-    if run["snapshot_mover"] == "transfer":
-        show = _result(client.query("run.show", {"handle": run["run_id"]}))
-        snapshot_attempt = show["transfer_attempt_ids"]["snapshot"]
+    show = _result(client.query("run.show", {"handle": run["run_id"]}))
+    snapshot_attempt = show["transfer_attempt_ids"]["snapshot"] if run["snapshot_mover"] == "transfer" else None
 
     def new_card(receipt):
         return make_card(
@@ -199,6 +196,8 @@ def fetch(args):
             attempt=None if receipt is None else receipt["attempt"],
             receipt=None if receipt is None else receipt["manifest_sha256"],
             snapshot_attempt=snapshot_attempt,
+            # A store one version older sends no such field.
+            replaced_by=show.get("replaced_by", []),
         )
 
     def write_metadata(directory, receipt=None):
@@ -226,7 +225,7 @@ def fetch(args):
             if run["account"] and run["account"] != session.hello["user"]:
                 raise LedgerError("submit_identity_changed", "site account differs from the frozen run account")
             hostnames = resolved["submission"]["hostnames"]
-            if hostnames and not any(fnmatch.fnmatchcase(session.hello["host"], p) for p in hostnames):
+            if hostnames and not host_matches(session.hello["host"], hostnames):
                 raise LedgerError("submit_identity_changed", "site hostname differs from the frozen run hostnames")
         try:
             existing = os.path.lexists(dest) and (

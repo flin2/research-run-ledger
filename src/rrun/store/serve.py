@@ -31,9 +31,14 @@ def serve_request(store: Store, request: object, *, before_write: "WriteCheck | 
 
 
 def check_recovery_project(store_path: Path, store_id: str, project_id: str, *, request_id: object = None) -> None:
-    """Recovery can bind a fresh ledger or one holding only this project."""
+    """Recovery can bind a fresh ledger, or one that holds no project or already holds this one."""
     with closing(open_ledger_database(store_path / "store.sqlite3", store_id, mode="ro")) as connection:
-        other = connection.execute("SELECT 1 FROM projects WHERE project_id != ? LIMIT 1", (project_id,)).fetchone()
+        # A ledger that already holds this project is a way back to it, even where other projects joined.
+        other = connection.execute(
+            "SELECT 1 FROM projects WHERE project_id != :id "
+            "AND NOT EXISTS (SELECT 1 FROM projects WHERE project_id = :id) LIMIT 1",
+            {"id": project_id},
+        ).fetchone()
         if other is not None:
             committed = (
                 isinstance(request_id, str)

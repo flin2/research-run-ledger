@@ -34,11 +34,13 @@ rrun clean ./hello --plan
 
 ## File transfers
 
-`rrun` has a built-in verified copy for staging snapshots and fetching outputs. To use optional HopCopy for large payloads, set `[transfer] command = ["hopcopy"]` in the workstation configuration and `[transfer] direct_max_bytes` in the site file. Payloads above that limit go through HopCopy with its own configuration. The ledger checks HopCopy's receipt against its manifest before accepting the copy.
+`rrun` has a built-in verified copy for staging snapshots and fetching outputs. To use optional HopCopy for large payloads, set `[transfer] command = ["hopcopy"]` in the workstation configuration and `[transfer] direct_max_bytes` in the site file. Payloads above that limit go through HopCopy with its own configuration. The ledger checks HopCopy's receipt against its manifest before accepting the copy. A site with [several accounts](https://github.com/flin2/research-run-ledger/blob/main/docs/sites.md#several-accounts) needs a `transfer_site` for each further account.
 
 ## More documentation
 
-- [Project ledgers](https://github.com/flin2/research-run-ledger/blob/main/docs/ledgers.md) for setup, binding, backup and handover between workstations.
+- [Runs](https://github.com/flin2/research-run-ledger/blob/main/docs/runs.md) for the keys of a spec, what a payload finds and what is kept.
+- [Site files](https://github.com/flin2/research-run-ledger/blob/main/docs/sites.md) for storage, scratch, caches, several accounts and every setting of a site.
+- [Project ledgers](https://github.com/flin2/research-run-ledger/blob/main/docs/ledgers.md) for choosing a ledger, backup and handover between workstations.
 - [Configuration and spec examples](https://github.com/flin2/research-run-ledger/tree/main/docs/examples) for Slurm, Torque and direct jobs, plus workstation settings for a local or remote store, transfer commands and notification hooks.
 - [Guide for scripts and agents](https://github.com/flin2/research-run-ledger/blob/main/docs/agents.md) for choosing commands, following events and interpreting exit codes.
 - [Scheduler driver interface](https://github.com/flin2/research-run-ledger/blob/main/docs/drivers.md) for adding a driver.

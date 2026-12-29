@@ -3,12 +3,12 @@
 Run one Slurm job from a Linux or macOS workstation. The workstation holds the ledger's SQLite store, and the Slurm site runs the job over SSH.
 
 - Install `rrun` ([installation](../README.md#install)) and have Git with a commit identity configured.
-- Have a working SSH alias called `example-cluster` for your Slurm account. The account needs Bash, Python 3.8 or newer, Slurm commands and writable run and scratch directories shared by the login and compute nodes.
+- Have a working SSH alias called `example-cluster` for your Slurm account. The account needs Bash, Python 3.8 or newer, Slurm commands and a writable run directory shared by the login and compute nodes.
 - Have a writable directory on a separate mounted filesystem for the manifest backup that `clean` requires when everything you fetch stays on the store's workstation.
 
 ## Configure the workstation and the site
 
-Download the [example files](examples/). Set `examples` to the absolute path to that directory. Start with a fresh `rrun` configuration directory. In your copy of `config.toml`, replace `/mnt/backup-disk/rrun` in both backup entries with your backup directory. In `sites/example-cluster.toml`, replace `alice`, `login.example.org`, the Python path, both storage paths and `general` with the values for your site. The site file's `hostnames` must match exactly what `hostname` prints on the login host, often a short name rather than the full domain name; `rrun site check` reports the name it saw. Keep the key `example-cluster` for this example. Set `process_tracking` to match your site's Slurm setup.
+Download the [example files](examples/). Set `examples` to the absolute path to that directory. Start with a fresh `rrun` configuration directory. In your copy of `config.toml`, replace `/mnt/backup-disk/rrun` in both backup entries with your backup directory. In `sites/example-cluster.toml`, replace `alice`, `login.example.org`, the Python path, the storage root and `general` with the values for your site. The site file's `hostnames` must match what `hostname -f` prints on the login host; `rrun site check` reports the name it saw. Create the storage root on the cluster; `rrun site check` fails while it does not exist. Keep the key `example-cluster` for this example. Set `process_tracking` to match your site's Slurm setup. The example keeps each job's scratch in the run folder; [site files](sites.md#scratch) lists the other places.
 
 ```bash
 examples=/path/to/research-run-ledger/docs/examples
@@ -21,7 +21,7 @@ rrun site check example-cluster
 
 ## Create a project
 
-Create a Git repository and register it with the ledger. The payload writes one file into the run directory. Commit the project file, script and spec so `rrun submit` can stage a verified snapshot.
+Create a Git repository and register it with the ledger. `project init` writes `.rrun/project.toml`, which records the site and the [ledger choice](ledgers.md#choose-a-ledger). The payload writes one file into `DIR_OUTPUT`. Commit the project file, script and spec so `rrun submit` can stage a verified snapshot. [Runs](runs.md) describes every key of a spec and what a payload finds.
 
 ```bash
 mkdir "$HOME/example-project"
@@ -32,7 +32,7 @@ cp "$examples/run.toml" run.toml
 cat > run.sh <<'SH'
 #!/bin/bash
 set -eu
-printf 'Hello from the run\n' > "$DIR_RUN/output/hello.txt"
+printf 'Hello from the run\n' > "$DIR_OUTPUT/hello.txt"
 SH
 chmod +x run.sh
 git add .rrun/project.toml run.toml run.sh
@@ -63,7 +63,7 @@ rrun show ./hello
 
 ## Give the project its own ledger
 
-The steps above used the default ledger. To keep future runs in a managed ledger on the same workstation, bind the project and commit the changed project file. The `hello` run stays in the default ledger. From the bound project, `ls` can find it and you can select its ledger explicitly.
+The steps above used the default ledger. To keep future runs in a managed ledger on the same workstation, bind the project and commit the changed project file. The `hello` run stays in the default ledger, and `ledger init` prints how to reach it and how to go back. From the bound project, `ls` can find it and you can select its ledger explicitly.
 
 ```bash
 rrun ledger init

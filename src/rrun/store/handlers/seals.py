@@ -35,7 +35,7 @@ def record(ctx, args, *, emit_changes=True):
     if run is None:
         raise LedgerError("dependency_missing", "run is not registered", run_id=run_id)
     jobs = conn.execute("SELECT job_name, outcome FROM jobs WHERE run_id = ? AND role != 'seal'", (run_id,)).fetchall()
-    if not freeze_allowed({row["job_name"]: row["outcome"] for row in jobs}):
+    if run["launch_state"] != "abandoned" and not freeze_allowed({row["job_name"]: row["outcome"] for row in jobs}):
         raise LedgerError("seal_jobs_active", "payload jobs have not stopped", run_id=run_id)
     row = conn.execute("SELECT file_count, byte_total FROM manifests WHERE digest = ?", (digest,)).fetchone()
     if row is None:
@@ -57,20 +57,24 @@ def record(ctx, args, *, emit_changes=True):
     result, unmet = expectations_result(patterns, [e["path"] for e in entries])
     if (result, list(unmet)) != (args["expectations"], args["unmet_patterns"]):
         raise LedgerError("seal_manifest_mismatch", "expectations do not match manifest", digest=digest)
+    seal_job = args["seal_job"]
     if (
-        args["seal_job"] is not None
+        seal_job is not None
         and not conn.execute(
-            "SELECT 1 FROM jobs WHERE run_id = ? AND job_name = ? AND role = 'seal'", (run_id, args["seal_job"])
+            "SELECT 1 FROM jobs WHERE run_id = ? AND job_name = ? AND role = 'seal'", (run_id, seal_job)
         ).fetchone()
     ):
-        raise ValueError("seal job is not registered")
+        if run["launch_state"] != "abandoned":
+            raise ValueError("seal job is not registered")
+        # The reply to its submission was lost before the run was given up, so the seal is kept without it.
+        seal_job = None
     number = conn.execute("SELECT COALESCE(MAX(seal_number), 0) + 1 FROM seals WHERE run_id = ?", (run_id,)).fetchone()[
         0
     ]
     conn.execute(
         "INSERT INTO seals (run_id, seal_number, manifest_digest, sealed_at, file_count, byte_total, "
         "expectations_result, seal_job_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (run_id, number, digest, args["sealed_at"], count, total, result, args["seal_job"]),
+        (run_id, number, digest, args["sealed_at"], count, total, result, seal_job),
     )
     conn.execute(
         "UPDATE seals SET superseded_by = ? WHERE run_id = ? AND seal_number != ? AND superseded_by IS NULL",

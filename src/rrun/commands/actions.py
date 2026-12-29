@@ -90,7 +90,7 @@ def cancel(args):
     if not jobs:
         return result
 
-    site, driver = inspect._site(config, run["site_key"])
+    site, driver = inspect._site(config, run["site_key"], run["account"])
     inspect._require(driver, "cancel")
     inspect._require(driver, "observe")
     holder = str(uuid.uuid4())
@@ -135,7 +135,7 @@ def alter(args):
     config, client = inspect._context(args)
     resolved = inspect._run(client, args.run)
     run = resolved["run"]
-    site, driver = inspect._site(config, run["site_key"])
+    site, driver = inspect._site(config, run["site_key"], run["account"])
     changes = {
         "throttle": args.throttle,
         "hold": args.hold,
@@ -256,7 +256,7 @@ def execute(args):
     resolved = inspect._run(client, args.run)
     run = resolved["run"]
     root = inspect._root(resolved)
-    site, driver = inspect._site(config, run["site_key"])
+    site, driver = inspect._site(config, run["site_key"], run["account"])
     if args.in_job and "exec_in_job" not in driver.capabilities:
         raise LedgerError("exec_in_job_unsupported", f"driver {driver.name} cannot run a command in an allocation")
     owner = {"run_id": run["run_id"]}

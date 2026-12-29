@@ -135,6 +135,18 @@ def test_environment_actor_takes_precedence(monkeypatch):
     assert actor["session"] == "abc"
 
 
+def test_detected_session_is_not_renamed_after_the_client(monkeypatch):
+    from rrun.commands.admin import actor
+    from rrun.common.config import config_dir
+
+    config_dir().mkdir(parents=True)
+    (config_dir() / "config.toml").write_text('[[actor.tool]]\nname = "codex"\nsession_env = "CODEX_THREAD_ID"\n')
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread")
+    monkeypatch.setattr(reads, "ls", lambda args: actor(args.actor))
+    identity = tools.call("list_runs", {}, ("client", "1"))["structuredContent"]
+    assert (identity["kind"], identity["tool"], identity["session"]) == ("agent", "codex", "thread")
+
+
 def test_wait_deadline_result(monkeypatch):
     def deadline(args):
         assert args.deadline == "0.05s"

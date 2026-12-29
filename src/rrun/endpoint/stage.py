@@ -6,15 +6,32 @@ import ctypes
 import errno
 import json
 import os
+import pwd
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import sys
 import tarfile
 
 from . import layout, manifest
-from .server import OpError
+from .launcher import RUN_SCRATCH_FORMS
+from .server import OpError, endpoint_home
+
+
+def _shared_root(root):
+    """Return the group of a root that two accounts write, making only a named ledger's folders below it."""
+    parent = os.path.dirname(root)
+    base = os.path.dirname(parent) if os.path.basename(parent) == "_ledgers" else root
+    try:
+        gid = os.stat(base).st_gid
+    except OSError as exc:
+        raise OpError("storage_resolution_failed", "shared run root is not available: {}".format(exc)) from exc
+    if base != root:
+        layout.shared_directory(parent, gid)
+        layout.shared_directory(root, gid)
+    return gid
 
 
 def claim_root(args, ctx):
@@ -23,13 +40,20 @@ def claim_root(args, ctx):
     store_id = args["store_id"]
     if not isinstance(store_id, str) or re.fullmatch(r"[0-9a-f]{32}", store_id) is None:
         raise ValueError("invalid store ID")
-    os.makedirs(root, exist_ok=True)
+    site, shared = args.get("site"), args.get("shared", False)
+    if shared:
+        gid = _shared_root(root)
+    else:
+        os.makedirs(root, exist_ok=True)
     marker = os.path.join(root, ".rrun-root")
     temp = os.path.join(root, ".rrun-claim-" + secrets.token_hex(16))
     descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as out:
-            json.dump({"schema": 1, "store_id": store_id}, out, separators=(",", ":"))
+            if shared:
+                os.fchown(out.fileno(), -1, gid)
+                os.fchmod(out.fileno(), 0o640)
+            json.dump(layout.root_marker(store_id, root, site, shared), out, separators=(",", ":"))
             out.flush()
             os.fsync(out.fileno())
         try:
@@ -43,18 +67,80 @@ def claim_root(args, ctx):
         with os.fdopen(descriptor, "r", encoding="utf-8") as source:
             info = os.fstat(source.fileno())
             value = json.load(source)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or not isinstance(value, dict)
-            or type(value.get("schema")) is not int
-            or value != {"schema": 1, "store_id": store_id}
-        ):
-            raise ValueError("different or invalid claim")
-    except (OSError, ValueError, UnicodeError) as exc:
-        raise OpError(
-            "root_claimed", "run root is claimed by another store or has an invalid marker; change storage.root"
-        ) from exc
+        problem = "its marker is invalid"
+        if stat.S_ISREG(info.st_mode):
+            problem = layout.marker_problem(value, store_id, root, site, shared)
+    except (OSError, ValueError, UnicodeError):
+        problem = "its marker cannot be read"
+    if problem is not None:
+        raise OpError("root_claimed", "run root {} cannot be used: {}; change storage.root".format(root, problem))
     return {"root": root}
+
+
+def _root_problem(configured, root):
+    """Say why `storage.root` cannot serve two accounts; both must name the folder by its physical path."""
+    physical = os.path.realpath(root)
+    if configured is None:
+        return "a site with [[account]] cannot use storage.resolver; set storage.root = {!r}".format(physical)
+    if configured != physical:
+        return "storage.root {!r} is not the physical path of the folder; set storage.root = {!r}".format(
+            configured, physical
+        )
+    try:
+        os.stat(physical)
+    except PermissionError:
+        # The lowest folder that can be looked up is the one that cannot be entered.
+        closed = os.path.dirname(physical)
+        while not os.path.isdir(closed):
+            closed = os.path.dirname(closed)
+        return "this account cannot enter {}, a folder above storage.root".format(closed)
+    except OSError:
+        pass
+    quoted = shlex.quote(physical)
+    if not os.path.isdir(physical):
+        return "storage.root does not exist; set it up with: mkdir {0} && chgrp GROUP {0} && chmod 2775 {0}".format(
+            quoted
+        )
+    if os.stat(physical).st_mode & 0o070 != 0o070:
+        return "the group of storage.root lacks rwx; set it up with: chgrp GROUP {0} && chmod 2775 {0}".format(quoted)
+    return None
+
+
+def _scratch_problem(path, accounts, root):
+    """Say why a scratch place cannot serve two accounts: each needs its own folder outside the shared root."""
+    if path in RUN_SCRATCH_FORMS:
+        return "is inside the run directory, which the other account may read"
+    current = pwd.getpwuid(os.geteuid())
+    root = os.path.realpath(root)
+    seen = {}
+    for name in accounts:
+        try:
+            entry = current if name == current.pw_name else pwd.getpwnam(name)
+        except KeyError:
+            return "cannot be checked, as the site knows no account {!r}".format(name)
+        home = endpoint_home(current) if name == current.pw_name else entry.pw_dir
+        place = os.path.realpath(layout.expand_place(path, home, entry.pw_name))
+        if os.path.commonpath((root, place)) == root:
+            return "lies in the shared root for account {!r}: {}".format(name, place)
+        if place in seen:
+            return "is the same folder for accounts {!r} and {!r}: {}; $USER in the path separates the accounts".format(
+                seen[place], name, place
+            )
+        seen[place] = name
+    return None
+
+
+def shared_check(args, ctx):
+    """Check, for a site with several accounts, the root and the scratch places as configured there."""
+    try:
+        return {
+            "root": _root_problem(args["configured"], args["root"]),
+            "scratch": {
+                name: _scratch_problem(path, args["accounts"], args["root"]) for name, path in args["scratch"].items()
+            },
+        }
+    except (OSError, ValueError) as exc:
+        raise OpError("storage_resolution_failed", str(exc)) from exc
 
 
 def _paths(args):
@@ -111,17 +197,24 @@ def stage_prepare(args, ctx):
         raise ValueError("transfer must be a boolean")
     if not transfer:
         expected = _expected(args)
-    claim_root(args, ctx)
+    root = claim_root(args, ctx)["root"]
+    shared = args.get("shared", False)
     project_dir = os.path.dirname(os.path.dirname(final))
     snapshots_dir = os.path.dirname(final)
     for directory in (project_dir, snapshots_dir):
         if os.path.islink(directory):
             raise OpError("staging_invalid", "project and snapshots directories must not be symlinks")
-        os.makedirs(directory, exist_ok=True)
+        if shared:
+            layout.shared_directory(directory, os.stat(root).st_gid)
+        else:
+            os.makedirs(directory, exist_ok=True)
     if transfer:
         if os.path.lexists(final):
             if os.path.islink(final) or not os.path.isdir(final):
                 raise OpError("staging_invalid", "snapshot is not a directory")
+            # A transfer command publishes with the source's modes, which followed the workstation's umask up to 0.2.0.
+            if os.stat(final).st_uid == os.geteuid():
+                _readonly(final)
             return {"status": "present", "path": final}
         return {"status": "absent", "path": final}
     if os.path.lexists(final):
@@ -437,6 +530,7 @@ def snapshot_remove(args, ctx):
 
 OPS = {
     "claim_root": claim_root,
+    "shared_check": shared_check,
     "stage_prepare": stage_prepare,
     "stage_publish": stage_publish,
     "stage_reset": stage_reset,

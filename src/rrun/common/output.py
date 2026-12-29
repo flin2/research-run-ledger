@@ -249,6 +249,14 @@ def _show_text(result: dict) -> str:
         )
     if not result.get("resources"):
         lines.append("    none")
+    # A run without these, or a store one version older, gets no line.
+    if result.get("replaces"):
+        lines.append(f"  Replaces:  {result['replaces']}")
+    if result.get("replaced_by"):
+        lines.append("  Replaced by: " + ", ".join(result["replaced_by"]))
+    if result.get("pins"):
+        lines.append("  Pins:")
+        lines.extend(_tree(result["pins"], 4))
     location = result.get("retrieval_location") or {}
     lines.append(f"  Retrieved: {_scalar(location.get('path')) or 'not retrieved'}")
     lines.append(f"  Next:      {_scalar(result.get('next'))}")
@@ -259,18 +267,22 @@ def _show_text(result: dict) -> str:
 
 def _site_check_text(result: dict) -> str:
     lines = [f"Site check: {result.get('site', '')}"]
-    width = max((len(check.get("name", "")) for check in result["checks"]), default=0)
-    for check in result["checks"]:
+    names = [
+        f"{check['account']}: {check.get('name', '')}" if "account" in check else check.get("name", "")
+        for check in result["checks"]
+    ]
+    width = max((len(name) for name in names), default=0)
+    for label, check in zip(names, result["checks"]):
         status = "ok" if check.get("ok") else "FAIL"
         value = check.get("value")
         if isinstance(value, dict):
             detail = ", ".join(f"{key}={_scalar(item)}" for key, item in value.items() if item is not None)
         else:
             detail = _scalar(value)
-        fix = check.get("fix")
-        if fix:
-            detail += ("; " if detail else "") + f"fix: {fix}"
-        lines.append(f"  {check.get('name', '') + ':':<{width + 1}} {status}" + (f" - {detail}" if detail else ""))
+        for name in ("warning", "fix"):
+            if check.get(name):
+                detail += ("; " if detail else "") + f"{name}: {check[name]}"
+        lines.append(f"  {label + ':':<{width + 1}} {status}" + (f" - {detail}" if detail else ""))
     return "\n".join(lines)
 
 

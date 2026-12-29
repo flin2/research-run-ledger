@@ -12,7 +12,7 @@ from rrun.endpoint.launcher import validate as _validate
 
 
 def validate(data):
-    """Return a validated schema 1 record or a stable refusal."""
+    """Return a validated record or a stable refusal."""
     try:
         return _validate(data)
     except (ValueError, TypeError, KeyError) as exc:

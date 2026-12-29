@@ -17,6 +17,7 @@ from rrun.codes import LedgerError
 from rrun.common.checkpoints import checkpoint
 from rrun.common.config import effective_alias
 from rrun.common.output import ToolError
+from rrun.common.sites import claim_arguments
 from rrun.common.transport import SSHTransport
 from rrun.endpoint import manifest, stage
 from rrun.mover.base import select_mover
@@ -179,6 +180,7 @@ def place_snapshot(snapshot, *, site, config, session, root, store_id, project, 
         "snapshot": snapshot.directory_name,
         "token": token,
         "manifest": snapshot.manifest,
+        **claim_arguments(site),
     }
     prepared = _request(session, "stage_prepare", args)
     if prepared["status"] == "reused":

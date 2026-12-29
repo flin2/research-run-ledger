@@ -1,10 +1,12 @@
 # Copyright (C) 2026 Feng Lin
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Reconciliation supplies one seal for a direct run with independent jobs."""
+"""Direct runs with several jobs get one seal, and their jobs start only on the recorded host."""
 
 import json
 from types import SimpleNamespace
 
+from clean.test_abandoned_run import _newest, _setup
+from clean.test_checkpoint_readers import _interrupted, _invoke
 from observe.support_runs import seed
 from rrun.client.client import Client
 from rrun.client.transport import InProcessTransport
@@ -12,6 +14,7 @@ from rrun.commands.reconcile import supply_missing_seal
 from rrun.drivers.direct import DirectDriver
 from rrun.endpoint import reconcile
 from rrun.store import Store
+from submit.test_integration import git, prepared  # noqa: F401
 
 
 def test_direct_multiple_jobs_reconcile_supplies_one_new_seal(tmp_path):
@@ -79,3 +82,37 @@ def test_direct_multiple_jobs_reconcile_supplies_one_new_seal(tmp_path):
             "SELECT seal_number, superseded_by FROM seals WHERE run_id=? ORDER BY seal_number", (run,)
         ).fetchall()
         assert [tuple(s) for s in seals] == [(1, 2), (2, None)]
+
+
+def test_direct_jobs_start_only_on_the_recorded_host(prepared, capsys, monkeypatch, tool_env):  # noqa: F811
+    repo, scheduler, base = prepared
+    _setup(prepared, tool_env, monkeypatch, "direct")
+    (repo / "run.sh").write_text("#!/bin/bash\nexit 1\n")
+    git(repo, "commit", "-qam", "fail")
+    units = base / "units"
+    # Two hosts share the site's storage and its host pattern; a unit runs to its end at once and is then forgotten.
+    for name, code in {
+        "hostname": 'echo "$TEST_HOST"',
+        "systemd-run": f'echo "$TEST_HOST" >> "{units}"\n'
+        'for arg; do case $arg in --setenv=*) export "${arg#--setenv=}";; esac; done\n"$arg" >/dev/null 2>&1 || true',
+        "systemctl": '[ "$2" = list-units ] || { echo LoadState=not-found; exit 1; }',
+    }.items():
+        path = scheduler.bin / name
+        path.write_text("#!/bin/sh\n" + code + "\n")
+        path.chmod(0o755)
+
+    def refused_elsewhere(*args):
+        monkeypatch.setenv("TEST_HOST", "node2.example.org")
+        error = _invoke(capsys, 3, *args)["error"]
+        assert error["code"] == "submit_identity_changed"
+        assert "node1.example.org" in error["message"] and "node2.example.org" in error["message"]
+        monkeypatch.setenv("TEST_HOST", "node1.example.org")
+        return _invoke(capsys, 0, *args)["result"]
+
+    monkeypatch.setenv("TEST_HOST", "node1.example.org")
+    _interrupted(repo, "submit.rundir", "submit", "submit.toml")
+    run, _ = _newest(base)
+    assert refused_elsewhere("submit", "--resume", run)["run_id"] == run
+    _invoke(capsys, 0, "reconcile", "--site", "test")
+    assert len(refused_elsewhere("resubmit", run, "--failed")["retry_jobs"]) == 1
+    assert units.read_text().split() == ["node1.example.org"] * 2

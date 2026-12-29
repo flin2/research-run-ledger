@@ -89,7 +89,63 @@ def _snapshot(root):
     return snapshot
 
 
-def seal(run_dir, seal_job=None):
+def _share_entry(fd, gid):
+    """Give an open file or folder the root's group and group read, changing only what differs."""
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode):
+        return
+    if info.st_gid != gid:
+        os.fchown(fd, -1, gid)
+        info = os.fstat(fd)
+    mode = stat.S_IMODE(info.st_mode)
+    wanted = mode | stat.S_IRGRP
+    if stat.S_ISDIR(info.st_mode) or mode & stat.S_IXUSR:
+        wanted |= stat.S_IXGRP
+    if wanted != mode:
+        os.fchmod(fd, wanted)
+
+
+def _share(root, report):
+    """Let the other account of a shared root read what the run left, without following a link.
+
+    Best effort: a failure is reported and never fails the run or its seal.
+    """
+    gid = os.stat(str(root)).st_gid
+
+    def failed(exc):
+        if not isinstance(exc, FileNotFoundError):
+            report("seal: cannot share with the group: {}".format(exc))
+
+    for name in ("output", "logs", "checkpoint"):
+        top = str(root / name)
+        if os.path.islink(top):
+            continue
+        try:
+            for _parent, _folders, files, folder in os.fwalk(top, onerror=failed, follow_symlinks=False):
+                try:
+                    _share_entry(folder, gid)
+                except OSError as exc:
+                    failed(exc)
+                for leaf in files:
+                    try:
+                        if not stat.S_ISREG(os.stat(leaf, dir_fd=folder, follow_symlinks=False).st_mode):
+                            continue
+                        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+                        try:
+                            _share_entry(fd, gid)
+                        finally:
+                            os.close(fd)
+                    except OSError as exc:
+                        failed(exc)
+        except OSError as exc:
+            failed(exc)
+
+
+def _report(message):
+    print(message, flush=True)
+
+
+def seal(run_dir, seal_job=None, report=_report):
     """Write a digest-named manifest and an exclusive numbered seal receipt."""
     started_at = _time()
     root = Path(run_dir)
@@ -100,6 +156,9 @@ def seal(run_dir, seal_job=None):
         while pattern.startswith("./"):
             pattern = pattern[2:]
         patterns.append(pattern)
+    # Before the evidence below is taken, as sharing changes modes and change times.
+    if data.get("shared_group"):
+        _share(root, report)
     before = _snapshot(root)
     try:
         entries = _entries(root)

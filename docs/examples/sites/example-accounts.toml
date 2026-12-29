@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# One person with two accounts of one cluster. "Several accounts" in docs/sites.md gives the setup.
+schema = 1
+
+[site]
+key = "example-accounts"
+user = "alice"
+hostnames = ["login.example.org"]
+
+[ssh]
+alias = "example-alice"
+python = "/usr/bin/python3"
+
+[scheduler]
+driver = "slurm"
+
+[storage]
+# The physical path of one folder that both accounts write.
+root = "/group/lab/alice/shared-rrun"
+# Scratch differs by account and lies outside the root.
+scratch = { default = "/scratch/$USER/rrun" }
+
+[submit.defaults]
+partition = "general"
+
+[capabilities]
+process_tracking = "cgroup"
+
+# The further account. It states only what differs from the values above.
+[[account]]
+user = "bob"
+alias = "example-bob"
+
+# Keys here replace those of [submit.defaults] for this account.
+[account.submit.defaults]
+partition = "shared"

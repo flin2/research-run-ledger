@@ -12,5 +12,5 @@ site = "example-cluster"
 [ledger]
 name = "example-project"
 id = "89abcdef0123456789abcdef01234567"
-# rrun opens NAME-ID beneath this directory. A managed binding omits path. An unbound project omits the ledger table.
+# rrun opens NAME-ID beneath this directory. A managed binding omits path. The default ledger is name = "default", with no id.
 path = ".rrun/ledgers"

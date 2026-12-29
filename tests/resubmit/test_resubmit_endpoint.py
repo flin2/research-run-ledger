@@ -4,7 +4,10 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from rrun.endpoint import submit
+from rrun.endpoint.server import OpError
 
 
 def test_started_retry_recovers_and_reuses_receipt(tmp_path, monkeypatch):
@@ -28,7 +31,7 @@ def test_started_retry_recovers_and_reuses_receipt(tmp_path, monkeypatch):
     }
     calls = []
 
-    def run(argv):
+    def run(argv, **_):
         calls.append(argv)
         return 1, "", "lost reply"
 
@@ -44,3 +47,9 @@ def test_started_retry_recovers_and_reuses_receipt(tmp_path, monkeypatch):
     assert submit.submit_retry(args, ctx) == second
     assert len(calls) == 1
     assert (tmp_path / "state" / "resubmit.1.rt-abcdef.id").read_text() == "123\n"
+
+    # A client that registered the next batch comes only after the run was abandoned and checked.
+    (tmp_path / "state" / submit.CLAIM).write_bytes(submit.EXCLUDED)
+    with pytest.raises(OpError, match="abandoned"):
+        submit.submit_retry({**args, "number": 2}, ctx)
+    assert len(calls) == 1 and not list((tmp_path / "state").glob("resubmit.2.*"))

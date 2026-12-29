@@ -178,7 +178,7 @@ def register(ctx, args):
     if (manifest["file_count"], manifest["byte_total"]) != (snap["file_count"], snap["byte_total"]):
         raise ValueError("snapshot counts do not match manifest")
     old = conn.execute(
-        "SELECT * FROM snapshots WHERE project_id = ? AND manifest_digest = ?", (project_id, digest)
+        "SELECT 1 FROM snapshots WHERE project_id = ? AND manifest_digest = ?", (project_id, digest)
     ).fetchone()
     if old is None:
         conn.execute(
@@ -197,21 +197,16 @@ def register(ctx, args):
             "INSERT INTO snapshot_repositories VALUES (?, ?, ?, ?)", [(project_id, digest, *r) for r in repositories]
         )
     else:
-        saved = [
-            (r["layout_path"], r["commit_id"])
+        # The same files at other commits keep the first folder name; each run's commits are in run_repositories.
+        saved_paths = {
+            r["layout_path"]
             for r in conn.execute(
-                "SELECT layout_path, commit_id FROM snapshot_repositories "
-                "WHERE project_id = ? AND manifest_digest = ? ORDER BY layout_path",
+                "SELECT layout_path FROM snapshot_repositories WHERE project_id = ? AND manifest_digest = ?",
                 (project_id, digest),
             )
-        ]
-        if (old["directory_name"], old["anchor_commit"], old["file_count"], old["byte_total"]) != (
-            snap["directory_name"],
-            snap["anchor_commit"],
-            snap["file_count"],
-            snap["byte_total"],
-        ) or saved != sorted(map(tuple, repositories)):
-            raise ValueError("snapshot metadata differs from registered snapshot")
+        }
+        if saved_paths != seen_paths:
+            raise ValueError("snapshot repository paths differ from registered snapshot")
     run_id = args["run_id"]
     conn.execute(
         "INSERT INTO runs (run_id, project_id, runname, label, kind, registered_at, submitted_by, site_key, "
@@ -448,7 +443,9 @@ def _record_receipts(ctx, run_id, jobs, expected):
         if old[0] is None and old[2] == "cancelled":
             raise ValueError("submission was already rejected")
         conn.execute(
-            "UPDATE jobs SET scheduler_job_id = ?, scheduler_visible_id = ?, submitted_at = COALESCE(submitted_at, ?) "
+            "UPDATE jobs SET scheduler_job_id = ?, scheduler_visible_id = ?, submitted_at = COALESCE(submitted_at, ?), "
+            # A retry that the scheduler did not know when it was looked for, and that has been found since.
+            "outcome = CASE WHEN scheduler_job_id IS NULL AND outcome = 'unknown' THEN 'pending' ELSE outcome END "
             "WHERE run_id = ? AND job_name = ?",
             (job["id"], job["visible_id"], ctx.at, run_id, job["name"]),
         )
@@ -460,8 +457,6 @@ def _record_receipts(ctx, run_id, jobs, expected):
 
 def _reject_jobs(ctx, run_id, jobs, reason):
     """Cancel only unsubmitted rows and refresh the jobs fact."""
-    from rrun.store.handlers.resubmit import jobs_fact
-
     conn = ctx.connection
     for name in jobs:
         changed = conn.execute(
@@ -471,8 +466,15 @@ def _reject_jobs(ctx, run_id, jobs, reason):
         )
         if changed.rowcount != 1:
             raise ValueError("cannot reject an accepted job")
-    fact = jobs_fact(conn, run_id)
-    conn.execute(
+    _refresh_jobs(ctx, run_id)
+
+
+def _refresh_jobs(ctx, run_id):
+    """Set the run's jobs fact from its jobs."""
+    from rrun.store.handlers.resubmit import jobs_fact
+
+    fact = jobs_fact(ctx.connection, run_id)
+    ctx.connection.execute(
         "UPDATE runs SET jobs_state=?, jobs_changed_at=? WHERE run_id=? AND jobs_state<>?",
         (fact, ctx.at, run_id, fact),
     )

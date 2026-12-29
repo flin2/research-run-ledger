@@ -24,5 +24,18 @@ def select_mover(payload_bytes: int, site: Site, config: Config) -> Literal["bui
                     "configure transfer.command in config.toml or adjust the site limit"
                 ).format(payload_bytes, limit),
             )
+        # Without a route of its own the copy would log in as the site's own account.
+        account = getattr(site, "account", None)
+        if account is not None and any(
+            item["user"] == account and item["transfer_site"] is ABSENT for item in site.tables["account"]
+        ):
+            raise LedgerError(
+                "transfer_needed",
+                (
+                    "payload of {} bytes exceeds site transfer.direct_max_bytes {}, and account {!r} "
+                    "has no transfer_site; set transfer_site in its [[account]] entry"
+                ).format(payload_bytes, limit, account),
+                fix=str(site.path),
+            )
         return "transfer"
     return "builtin"

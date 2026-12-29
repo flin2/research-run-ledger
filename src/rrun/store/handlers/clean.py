@@ -7,6 +7,7 @@ import os
 import re
 
 from rrun.codes import LedgerError, lookup
+from rrun.endpoint.launcher import is_attempt_scratch
 from rrun.model.parsers.slurm import expand_array_spec
 from rrun.store.handlers import headline
 from rrun.store.handlers.ownership import require_owner
@@ -73,6 +74,59 @@ def _stored_terminal(db, run_id):
     return bool(jobs) and all(row["outcome"] in _TERMINAL for row in [*jobs, *tasks])
 
 
+def _readers(db, run_id):
+    """Return the runs that the stored facts do not release from this run's checkpoint."""
+    return db.execute(
+        "SELECT r.* FROM checkpoint_deps d JOIN runs r ON r.run_id = d.run_id WHERE d.checkpoint_run_id = ? "
+        # Cleaning an abandoned run needed evidence that its writers had stopped.
+        "AND NOT (r.launch_state = 'abandoned' AND r.site_data_state = 'cleaned') AND "
+        "(NOT EXISTS (SELECT 1 FROM jobs j WHERE j.run_id = r.run_id) OR "
+        "EXISTS (SELECT 1 FROM jobs j WHERE j.run_id = r.run_id AND "
+        "(j.outcome IS NULL OR j.outcome NOT IN ('succeeded','failed','cancelled'))) OR "
+        "EXISTS (SELECT 1 FROM tasks t WHERE t.run_id = r.run_id AND "
+        "(t.outcome IS NULL OR t.outcome NOT IN ('succeeded','failed','cancelled')))) ORDER BY r.run_id",
+        (run_id,),
+    ).fetchall()
+
+
+def _reader_evidence(value):
+    """Return what the site showed of abandoned readers: those that no job can read for, and why others still hold."""
+    if value is None:
+        return set(), {}
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"released", "held"}
+        or not isinstance(value["released"], list)
+        or not isinstance(value["held"], dict)
+        or any(not isinstance(item, str) or not item for item in [*value["released"], *value["held"].values()])
+    ):
+        raise ValueError("invalid checkpoint reader evidence")
+    return set(value["released"]), value["held"]
+
+
+def _reader(db, run):
+    """Describe an abandoned reader for the check at the site."""
+    return {
+        **{
+            name: run[name] for name in ("run_id", "account", "host_seen", "run_root", "run_directory", "registered_at")
+        },
+        "hostnames": [
+            row[0]
+            for row in db.execute(
+                "SELECT pattern FROM run_hostnames WHERE run_id = ? ORDER BY ordinal", (run["run_id"],)
+            )
+        ],
+        "jobs": [
+            dict(row)
+            for row in db.execute(
+                "SELECT job_name AS name, role, scheduler_job_id, array_spec FROM jobs WHERE run_id = ? "
+                "ORDER BY ordinal",
+                (run["run_id"],),
+            )
+        ],
+    }
+
+
 def blockers(
     db,
     run_id,
@@ -86,6 +140,7 @@ def blockers(
     now,
     discard_unsealed=None,
     config=None,
+    readers=None,
 ):
     """Evaluate eligibility using stored facts and a complete, recent site observation."""
     run = _run(db, run_id)
@@ -101,12 +156,22 @@ def blockers(
         raise ValueError("discard reason must be nonempty text")
     if attestation and not attest_required:
         add("clean_attestation_unavailable", "this site does not require an attestation")
-    # An attestation covers what the scheduler cannot show; it never overrides a stored job that is still active.
-    stopped = (
-        bool(attestation) and _stored_terminal(db, run_id) if attest_required else _stopped(db, run, observation, now)
-    )
-    if not stopped:
-        add("clean_writers_active", "writer-stopped evidence is incomplete")
+    released, reasons = _reader_evidence(readers)
+    # The site's check of an abandoned run counts for more than what the ledger last saw, or never learned, of its jobs.
+    abandoned = run["launch_state"] == "abandoned"
+    held = reasons.get(run_id) if abandoned else None
+    quiet = abandoned and run_id in released
+    # An attestation covers what the scheduler cannot show; it never overrides a job that is still active.
+    if held is not None:
+        stopped = False
+        add("clean_writers_active", "a job of this abandoned run may still start or run: " + held)
+    else:
+        if attest_required:
+            stopped = bool(attestation) and (quiet or _stored_terminal(db, run_id))
+        else:
+            stopped = quiet or _stopped(db, run, observation, now)
+        if not stopped:
+            add("clean_writers_active", "writer-stopped evidence is incomplete")
     for issue in scratch_issues:
         if not (
             attest_required and stopped and issue.split(": ", 1)[-1] == "scheduler cannot confirm scratch recovery"
@@ -123,7 +188,7 @@ def blockers(
         if not (discard_unsealed and discardable):
             add("clean_outputs_open", "outputs are still open")
             if discardable:
-                found[-1]["fix"] = "pass --discard-unsealed REASON"
+                found[-1]["fix"] = "run rrun reconcile to record a seal the site has, or pass --discard-unsealed REASON"
     else:
         retrieved = run["retrieval_state"] in ("complete", "not_needed")
         if run["retrieval_state"] == "partial":
@@ -148,18 +213,15 @@ def blockers(
                 found[-1]["fix"] = "run rrun backup create with an off-disk backup target configured"
             else:
                 add("clean_manifest_on_store", "current sealed manifest has no copy off the home disk")
-    holds = db.execute(
-        "SELECT r.run_id FROM checkpoint_deps d JOIN runs r ON r.run_id = d.run_id "
-        "WHERE d.checkpoint_run_id = ? AND r.launch_state <> 'abandoned' AND "
-        "(NOT EXISTS (SELECT 1 FROM jobs j WHERE j.run_id = r.run_id) OR "
-        "EXISTS (SELECT 1 FROM jobs j WHERE j.run_id = r.run_id AND "
-        "(j.outcome IS NULL OR j.outcome NOT IN ('succeeded','failed','cancelled'))) OR "
-        "EXISTS (SELECT 1 FROM tasks t WHERE t.run_id = r.run_id AND "
-        "(t.outcome IS NULL OR t.outcome NOT IN ('succeeded','failed','cancelled')))) ORDER BY r.run_id",
-        (run_id,),
-    ).fetchall()
+    holds = []
+    for reader in _readers(db, run_id):
+        name = reader["run_id"]
+        if reader["launch_state"] != "abandoned":
+            holds.append(name)
+        elif name not in released:
+            holds.append(f"{name} (abandoned: {reasons[name]})" if name in reasons else name)
     if holds:
-        add("clean_checkpoint_held", "checkpoint is held by: " + ", ".join(row[0] for row in holds))
+        add("clean_checkpoint_held", "checkpoint is held by: " + ", ".join(holds))
     if db.execute("SELECT 1 FROM pins WHERE run_id = ?", (run_id,)).fetchone():
         add("clean_pinned", "run is pinned")
     if run["site_data_state"] != "present":
@@ -172,6 +234,10 @@ def blockers(
     if owner != actor_id and not (isinstance(takeover, str) and takeover.strip()):
         add("takeover_required", "run is owned by another actor")
     return found
+
+
+# An abandoned run without a recorded folder never gets one: no job of it can start, and it has nothing to clean.
+_NEEDS_SNAPSHOTS = "site_data_state <> 'cleaned' AND NOT (launch_state = 'abandoned' AND site_data_state = 'absent')"
 
 
 def _placement_key(run):
@@ -189,7 +255,7 @@ def _snapshot(db, run):
         row
         and not db.execute(
             "SELECT 1 FROM runs WHERE project_id = ? AND snapshot_digest = ? AND site_key = ? AND run_root = ? "
-            "AND run_id <> ? AND site_data_state <> 'cleaned' LIMIT 1",
+            "AND run_id <> ? AND " + _NEEDS_SNAPSHOTS + " LIMIT 1",
             (*_placement_key(run), run["run_id"]),
         ).fetchone()
     ):
@@ -198,12 +264,11 @@ def _snapshot(db, run):
 
 
 def _stage_tokens(db, run):
-    # An abandoned run can still have a copy process from before abandonment.
     return [
         row[0]
         for row in db.execute(
             "SELECT intent_token_id FROM runs WHERE project_id = ? AND site_key = ? "
-            "AND (run_root = ? OR run_root IS NULL) AND site_data_state <> 'cleaned' AND intent_token_id IS NOT NULL",
+            "AND (run_root = ? OR run_root IS NULL) AND intent_token_id IS NOT NULL AND " + _NEEDS_SNAPSHOTS,
             (run["project_id"], run["site_key"], run["run_root"]),
         )
     ]
@@ -235,6 +300,9 @@ def context(ctx, args):
             "stage_tokens": _stage_tokens(db, run),
             "targets": targets,
             "reservation": json.loads(row[0]) if row else None,
+            "readers": [_reader(db, r) for r in _readers(db, run["run_id"]) if r["launch_state"] == "abandoned"],
+            # An abandoned run is described like such a reader, for the same check before its own data goes.
+            "own": _reader(db, run) if run["launch_state"] == "abandoned" and run["run_directory"] else None,
         }
 
 
@@ -258,6 +326,7 @@ def _eligibility(db, run, args, actor_id, now, *, config, replay=False):
         now=now,
         discard_unsealed=args.get("discard_unsealed"),
         config=config,
+        readers=args.get("readers"),
     )
     if (
         not replay
@@ -282,7 +351,7 @@ def check(ctx, args):
         "actor",
         "host_id",
     }
-    if set(args) not in (fields, fields | {"discard_unsealed"}) or not isinstance(args["actor"], dict):
+    if set(args) - {"discard_unsealed", "readers"} != fields or not isinstance(args["actor"], dict):
         raise ValueError("invalid cleanup check")
     db = ctx.connection
     actor = args["actor"]
@@ -339,12 +408,12 @@ def _valid_target(run, target, snapshot, stage_tokens, places, attested):
         return os.path.dirname(path) == parent and stage is not None and stage[1] not in stage_tokens
     if kind not in ("scratch_place", "node_local_scratch") or not isinstance(scratch, dict):
         return False
-    if os.path.dirname(path) != root or not os.path.basename(path).startswith("rrun-"):
-        return False
     if set(scratch) != {"state", "attempt", "owner", "evidence"}:
         return False
     attempt = scratch["attempt"]
     if not isinstance(attempt, str) or re.fullmatch(r"[A-Za-z0-9_.-]+\.r[0-9]+", attempt) is None:
+        return False
+    if not is_attempt_scratch(path, root, attempt, run["run_directory"]):
         return False
     if kind == "scratch_place" and root not in places:
         return False
@@ -380,8 +449,8 @@ def _valid_target(run, target, snapshot, stage_tokens, places, attested):
     )
 
 
-def _validate_plan(db, run, targets, attested):
-    snapshot = _snapshot(db, run)
+def _validate_plan(db, run, targets, attested, *, keep_snapshot):
+    snapshot = None if keep_snapshot else _snapshot(db, run)
     tokens = _stage_tokens(db, run)
     existing = _target_rows(db, run["run_id"])
     places = {
@@ -423,7 +492,9 @@ def begin(ctx, args):
         "scratch_issues",
         "targets",
     }
-    if set(args) not in (fields, fields | {"discard_unsealed"}):
+    # Sent only to leave a snapshot whose account cannot be reached: it is not a target and stays present.
+    keep = args.get("keep_snapshot", False)
+    if set(args) - {"discard_unsealed", "readers", "keep_snapshot"} != fields or type(keep) is not bool:
         raise ValueError("invalid cleanup reservation")
     db = ctx.connection
     run = _run(db, args["run_id"])
@@ -431,7 +502,8 @@ def begin(ctx, args):
     now = ctx.at if replay else format_time()
     found = _eligibility(db, run, args, ctx.actor_id, now, config=ctx.config, replay=replay)
     targets = args["targets"]
-    if not found and not _validate_plan(db, run, targets, args["attest_required"] and bool(args["attestation"])):
+    attested = args["attest_required"] and bool(args["attestation"])
+    if not found and not _validate_plan(db, run, targets, attested, keep_snapshot=keep):
         found.append(blocker("clean_plan_changed", "the targets changed while planning cleanup"))
     if found:
         raise LedgerError("clean_refused", "cleanup blocked", blockers=found)
@@ -462,7 +534,7 @@ def begin(ctx, args):
                 (target["size"], run["run_id"], target_id),
             )
         reservation.append({**target, "target_id": target_id})
-    snapshot = _snapshot(db, run)
+    snapshot = None if keep else _snapshot(db, run)
     if snapshot:
         db.execute(
             "UPDATE snapshot_placements SET state = 'tombstoned' "
@@ -474,6 +546,9 @@ def begin(ctx, args):
         (ctx.at, run["run_id"]),
     )
     detail = {"targets": reservation, "snapshot": snapshot}
+    # Nothing blocks, so any reader that the stored facts still list was released by the site's evidence.
+    if released := [row["run_id"] for row in _readers(db, run["run_id"])]:
+        detail["released_readers"] = released
     ctx.event(
         kind="clean.cleaning", run_id=run["run_id"], field="site_data", old="present", new="cleaning", detail=detail
     )
@@ -554,9 +629,10 @@ def reconcile_runs(ctx, args):
         ctx.connection.execute("BEGIN")
         result = runs(ctx, args)
         return {
+            **result,
             "runs": [
                 row for row in result["runs"] if _run(ctx.connection, row["run_id"])["site_data_state"] != "cleaning"
-            ]
+            ],
         }
 
 

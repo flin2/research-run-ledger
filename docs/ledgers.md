@@ -1,13 +1,44 @@
 # Project ledgers
 
-A project starts out using the default ledger. Give it its own ledger when you want a separate run history or need the history to travel with a synced project. Several projects can share one ledger.
+A ledger is one record of runs. A project uses the default ledger, which projects share, or a ledger of its own. Give it its own when you want a separate run history or need the history to travel with a synced project. Several projects can share one ledger.
 
 | Placement | Where the store lives | Access from another workstation |
 | --- | --- | --- |
 | Managed | In `NAME-ID/` under `[store] ledgers` on the configured home machine | Over SSH to the home machine, which coordinates writes |
 | In the project | In `.rrun/ledgers/NAME-ID/` in the project's main checkout by default | By syncing the whole directory, with one active workstation at a time |
 
-Upgrade every workstation, the store home machine and the installations used by scripts to 0.2.0 or newer before adding `[store] ledgers` or submitting again. A 0.1.x home cannot register the new run names and rejects the new configuration key, which can appear on an SSH client as `store_unreachable`. A 0.1.x client can send commands to the default ledger even from a checkout of a bound project.
+Upgrade every workstation, the store home machine and the installations used by scripts to 0.2.0 or newer before adding `[store] ledgers` or submitting again. A 0.1.x home cannot register the new run names and rejects the new configuration key, which can appear on an SSH client as `store_unreachable`. A 0.1.x client can send commands to the default ledger even from a checkout of a bound project. Later versions add keys to the project file, which need the same care: see [new keys](sites.md#new-keys-and-older-installations).
+
+## Choose a ledger
+
+`rrun project init` records the choice in `.rrun/project.toml`. `rrun ledger init` changes it later.
+
+| Ledger | With `project init` | With `ledger init` |
+| --- | --- | --- |
+| The default ledger | `--default-ledger`, or no flag | `--default` |
+| A managed ledger of its own | `--own-ledger` | no flag |
+| A ledger of its own in the project tree | none | `--in-project` |
+| Another ledger | `--join LEDGER` | `--join LEDGER` |
+
+- `LEDGER` is a managed ledger's name or `NAME-ID`, or the directory of a project, such as `..`. Joining a project that chose the default ledger chooses the default ledger.
+- The default ledger is written as `name = "default"` under `[ledger]`.
+- With `new_projects = "own"` under `[store]` in `config.toml`, `project init` without a flag gives a new project a ledger of its own. Inside another project, it also prints the command that joins that project's ledger instead. The default value is `"default"`.
+- With that setting, `submit` and `project init` without a flag refuse a project file that states no choice, until `rrun ledger init` makes one.
+- `ledger init` can be run again to change the choice. Commit the project file after each change and update every checkout.
+- The choice of the default ledger names no store. On a workstation whose default store does not hold the project, `rrun` reports that it is not registered in this central ledger. `rrun ledger init --default` registers it.
+
+## Go back to an earlier ledger
+
+Earlier runs stay in the ledger that recorded them. After a change, `ledger init` prints `Keep:` lines that say how to reach them and how to go back.
+
+| Earlier ledger | Reach its runs | Go back |
+| --- | --- | --- |
+| The default ledger | `--ledger default` | `rrun ledger init --default` |
+| A managed ledger | `--ledger NAME-ID` | `rrun ledger init --join NAME-ID` |
+| A ledger in the project tree | only by going back | `rrun ledger init --in-project --store-id ID` |
+
+- `rrun ledger init` without a flag does not go back to a managed ledger: it would create one of the same name, and the name is taken.
+- `ledger init` refuses to leave a ledger inside the project folder while that ledger holds runs that are unfinished or still have data on a site.
 
 ## Create a managed ledger
 
@@ -41,7 +72,7 @@ Run `rrun reconcile` and `rrun backup create` from the project on the active wor
 
 ## Join a ledger and commit the cutover
 
-To share an existing managed ledger, run `rrun ledger init --join NAME` from the joining project. To share the ledger of another bound project, give its directory. For example, from a nested repository run `rrun ledger init --join ..` to join the parent project's ledger. Each project needs a distinct project key in the shared ledger. A refused registration leaves the binding as it was. If an interrupted join left the file unbound, repeat the same join.
+To share an existing managed ledger, run `rrun ledger init --join NAME` from the joining project. To share the ledger of another bound project, give its directory. For example, from a nested repository run `rrun ledger init --join ..` to join the parent project's ledger. Each project needs a distinct project key in the shared ledger. A refused registration leaves the choice as it was. If a join was interrupted, repeat it.
 
 If the project tracks the 0.1.x `rrun-project.toml`, run `git rm -- rrun-project.toml` after creating or joining the ledger. This stages the deletion for the binding commit. A checkout with both project files is refused.
 
@@ -54,7 +85,7 @@ rrun config show
 rrun ledger ls
 ```
 
-Update every checkout and workstation before the next submission. The tracked binding names the ledger and pins its store ID. `rrun` refuses to open a missing database or one with a different ID. A workstation that has seen the binding also remembers it. If you submit from an older, unbound checkout on that workstation, `rrun` asks you to explicitly select the remembered ledger or `--ledger default`. Selecting the remembered ledger lets you rerun that exact commit without editing its project file. A workstation that has never seen the binding can still submit an old checkout to the default ledger.
+Update every checkout and workstation before the next submission. The tracked binding names the ledger and pins its store ID. `rrun` refuses to open a missing database or one with a different ID. A workstation that has seen the binding also remembers it. It refuses to submit from a checkout without the binding, such as an older one, until you select the remembered ledger or `--ledger default`, or run `rrun ledger init --default` or `rrun ledger unbind`. Selecting the remembered ledger lets you rerun that exact commit without editing its project file. A checkout that still names a ledger which this workstation left with `rrun ledger init` or `rrun ledger unbind` keeps using that ledger, and does not bring it back for the other checkouts. A workstation that has never seen the binding can still submit an old checkout to the default ledger, unless its `new_projects` is `"own"`.
 
 ## Work with runs after binding
 
@@ -111,5 +142,5 @@ A live restore can proceed after a sync refusal. If you preserved any conflict f
 ## Unbind and retire a ledger
 
 1. Stop new submissions to the ledger, finish active work and use `rrun clean --plan` with the relevant run handles before cleaning eligible site runs. Take and verify a final backup. For an in-project ledger, settle it while the project is still bound. Record the ledger name and ID, the project bindings and the backup location for future recovery.
-2. From every bound project, run `rrun ledger unbind`, commit the change to `.rrun/project.toml` and update every checkout. This routes future submissions to the default ledger. On a workstation that still remembers the old binding after receiving the unbind commit, run `rrun ledger unbind` there to clear that memory.
+2. From every bound project, run `rrun ledger init --default`, commit the change to `.rrun/project.toml` and update every checkout. This routes future submissions to the default ledger. `rrun ledger unbind` removes the choice instead, which a workstation with `new_projects = "own"` does not accept at submission. On a workstation that still remembers the old binding after receiving the commit, run the same command there to clear that memory.
 3. Move the retired managed directory out of `[store] ledgers` on the home machine. For an in-project ledger, save the complete directory outside the synced tree and let the removal sync. Keep archived copies outside live store locations. A new ledger can reuse the name with a new store ID and separate site roots, client state and backups.

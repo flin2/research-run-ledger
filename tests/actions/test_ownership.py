@@ -11,12 +11,12 @@ from rrun.store.schema import format_time
 RUN = "alpha/20261205T1200Z-abcdef"
 
 
-def request(op, args, user):
+def request(op, args, user, host="0123456789abcdef"):
     return {
         "protocol": 1,
         "request_id": str(uuid.uuid4()),
         "op": op,
-        "client": {"client_id": "client-1", "host_id": "host-1"},
+        "client": {"client_id": "client-of-" + host, "host_id": host},
         "actor": {"kind": "person", "user": user},
         "observed_at": format_time(),
         "args": args,
@@ -40,6 +40,9 @@ def test_ownership_and_takeover(tmp_path):
         assert denied["error"]["code"] == "takeover_required"
         assert denied["error"]["details"]["owner"]["user"] == "alice"
         assert "--takeover REASON" in denied["error"]["fix"]
+        assert denied["error"]["message"] == "run is owned by alice (person); pass --takeover REASON"
+        elsewhere = store.serve(request("run.require_owner", {"run_id": RUN}, "alice", "host-2"))["error"]["message"]
+        assert elsewhere.startswith("run is owned by alice (person) on another workstation (01234567);")
         assert db.execute("SELECT COUNT(*) FROM takeovers").fetchone()[0] == 0
         takeover = request("run.require_owner", {"run_id": RUN, "reason": "continue"}, "bob")
         assert store.serve(takeover)["result"]["changed"] is True

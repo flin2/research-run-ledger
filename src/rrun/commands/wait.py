@@ -180,6 +180,19 @@ def _bare_state(rows):
     return summarize_outcomes(children or [v["state"] for v in latest.values()])
 
 
+def _for_account(config, site, result, account=None):
+    """Return the part of a site's result about one account, the site's own unless named.
+
+    A site with one account has no parts, and its result is the account's.
+    """
+    parts = result.get("accounts")
+    if parts is None:
+        return result
+    from rrun.sites.tables import load_site_file
+
+    return parts.get(account or load_site_file(site, config=config).site["user"], result)
+
+
 def _poll(client, config, request, timeout, expired=False):
     runs = {item: _resolve(client, item, None) for item in request["items"] if ":" not in item}
     bare = [item for item in request["items"] if ":" in item]
@@ -207,8 +220,9 @@ def _poll(client, config, request, timeout, expired=False):
         if sep:
             site_result = observations[site]
             if runs:
-                reachable = site_result["checked"] or site_result.get("status") == "busy"
-                observed = site_result["checked"]
+                part = _for_account(config, site, site_result)
+                reachable = part["checked"] or part.get("status") == "busy"
+                observed = part["checked"]
             else:
                 reachable = site_result["status"] != "failed"
                 # A busy site was not observed this poll: no evidence, not lost evidence.
@@ -219,6 +233,7 @@ def _poll(client, config, request, timeout, expired=False):
         else:
             row = _resolve(client, item, None)
             site_result = reconciled.get(row["site_key"], {"checked": False})
+            site_result = _for_account(config, row["site_key"], site_result, row.get("account"))
             reachable = site_result["checked"] or site_result.get("status") == "busy"
             state = row["jobs_state"]
             verdict, _ = wait_verdict(_facts(row))

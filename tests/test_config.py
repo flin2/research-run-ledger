@@ -33,6 +33,7 @@ def test_sample_and_sources(files):
         "home": "local",
         "path": "$HOME/.local/share/rrun",
         "ledgers": "$HOME/.local/share/rrun-ledgers",
+        "new_projects": "default",
     }
     assert config.values["transfer"]["command"] is ABSENT
     assert config.values["backup"] == {
@@ -101,6 +102,8 @@ def test_unknown_config_keys(files, table):
         '[backup.keep]\nmonthly = "x"',
         '[backup]\nwarn_after_hours = "36"',
         '[kinds."Bad_name"]\nexpect_required = true\nsuggest_clean_after_days = 1',
+        '[store]\nnew_projects = "each"',
+        '[[actor.tool]]\nname = "codex"\nsession_env = ""',
     ],
 )
 def test_invalid_values(files, text):

@@ -3,9 +3,43 @@
 """Reconcile endpoint evidence with the store."""
 
 import base64
+from contextlib import ExitStack, contextmanager
 
 from rrun.commands.observe import _result
+from rrun.common.session import host_matches
 from rrun.store.handover import HANDOVER_ERRORS
+
+
+def _inspect_run(session, resolved, run_id, driver, timeout):
+    """Read one run's receipts in the session of its account, and look up the seal jobs that the store lacks."""
+    run = resolved["run"]
+    if run["account"] is not None and session.hello["user"] != run["account"]:
+        raise ValueError("site account differs from the frozen run account")
+    patterns = resolved["submission"]["hostnames"]
+    if patterns and not host_matches(session.hello["host"], patterns):
+        raise ValueError("site hostname differs from the frozen run hostnames")
+    inspected = session.request("reconcile_inspect", {"run_directory": run["run_directory"]}, timeout=timeout)
+    if inspected["driver"] and inspected["driver"] != driver.name:
+        raise ValueError("site driver differs from the frozen run driver")
+    known = {job["job_name"] for job in resolved["jobs"]}
+    for submission in inspected["seal_submissions"]:
+        if submission["name"] in known or "error" in submission:
+            continue
+        try:
+            submission["lookup"] = session.request(
+                "reconcile_find_seal",
+                {
+                    "run_directory": run["run_directory"],
+                    "run_id": run_id,
+                    "driver": driver.name,
+                    "name": submission["name"],
+                    "commands": driver.commands,
+                },
+                timeout=timeout,
+            )
+        except Exception as exc:
+            submission["lookup"] = {"status": "unknown", "reason": str(exc)}
+    return inspected
 
 
 def record_latest_seal(client, session, run_id, run_directory, timeout, holder):
@@ -41,28 +75,26 @@ def record_latest_seal(client, session, run_id, run_directory, timeout, holder):
     return _result(client.write("reconcile.seal", args))
 
 
-def supply_missing_seal(client, session, resolved, site, driver, holder, timeout):
-    """Supply a seal for stopped payloads, or leave uncertain work pending."""
+def supply_missing_seal(client, session, resolved, site, driver, holder, timeout, *, stopped=False):
+    """Supply a seal for stopped payloads, or leave uncertain work pending.
+
+    ``stopped`` says that the site's check of an abandoned run found that no job of it can run, whatever the ledger has.
+    """
     import hashlib
     import importlib
     import os
 
     from rrun.common.sites import ABSENT
     from rrun.launcher.headers import seal_header
-    from rrun.model.outcome import freeze_allowed
     from rrun.model.spec import resources
 
     run = resolved["run"]
     jobs = resolved["jobs"]
     if run["outputs_state"] != "open":
         return {"status": "already_sealed"}
-    payload = {j["job_name"]: j["outcome"] for j in jobs if j["role"] != "seal"}
-    if not freeze_allowed(payload) or any(
-        value not in ("succeeded", "failed", "cancelled") for value in payload.values()
-    ):
-        return {"status": "payload_active"}
-    if any(j["role"] == "seal" and j["outcome"] not in ("succeeded", "failed", "cancelled") for j in jobs):
-        return {"status": "seal_pending"}
+    active = [j for j in jobs if j["outcome"] not in ("succeeded", "failed", "cancelled")]
+    if active and not stopped:
+        return {"status": "seal_pending" if all(j["role"] == "seal" for j in active) else "payload_active"}
     after = _result(client.query("reconcile.receipt_status", {"run_id": run["run_id"]}))["receipt_number"]
     direct = session.request(
         "reconcile_direct_seal",
@@ -141,16 +173,146 @@ def supply_missing_seal(client, session, resolved, site, driver, holder, timeout
     return {"status": "submitted", **registered}
 
 
+def _supply_into_row(client, session, resolved, site, driver, holder, timeout, row, *, stopped=False):
+    """Supply a missing seal and say in the run's row what that did."""
+    supply = supply_missing_seal(client, session, resolved, site, driver, holder, timeout, stopped=stopped)
+    if supply["status"] in ("sealed", "existing"):
+        if supply["status"] == "sealed":
+            row["direct_seals"].append(
+                {"seal_number": supply["seal"]["seal_number"], "digest": supply["seal"]["digest"]}
+            )
+        if supply["seal"] and supply["seal"]["recorded"]:
+            row["seals_recorded"].append(supply["seal"])
+    elif supply["status"] == "submitted" and supply["created"]:
+        row["seal_jobs_submitted"].append({"name": supply["name"], "id": supply["id"]})
+    elif supply["status"] == "seal_unknown":
+        row["seal_pending"] = supply
+
+
+def _settle_run(client, session, inspected, site, driver, holder, recover_scratch, timeout, row):
+    """Recover a run's seal jobs, record or supply its seal, and recover its scratch."""
+    run_id = row["run_id"]
+    resolved = _result(client.query("run.resolve", {"handle": run_id, "project_id": None}))
+    orphan = _recover_seal_submissions(client, session, resolved, inspected, driver, holder, timeout)
+    if orphan:
+        row["seal_pending"] = orphan
+    elif inspected["seal_submissions"]:
+        resolved = _result(client.query("run.resolve", {"handle": run_id, "project_id": None}))
+    if resolved["run"]["outputs_state"] == "open" and not orphan:
+        seal = record_latest_seal(client, session, run_id, resolved["run"]["run_directory"], timeout, holder)
+        if seal is None:
+            _supply_into_row(client, session, resolved, site, driver, holder, timeout, row)
+        elif seal["recorded"]:
+            row["seals_recorded"].append(seal)
+    if recover_scratch:
+        _recover_targets(client, session, resolved, inspected, site, driver, holder, timeout, row)
+
+
+def _settle_abandoned(client, config, site_key, run_ids, recover_scratch, timeout):
+    """Record the seals and recover the scratch of the abandoned runs of which no job can start or run.
+
+    No payload job is submitted for them, and a seal is supplied only to a run whose retry reopened sealed outputs.
+
+    A failure is reported in the run's row: a run that was given up must not leave every later reconcile incomplete.
+    """
+    import uuid
+
+    import rrun.endpoint as endpoint
+    from rrun.commands.clean import _check_abandoned
+    from rrun.commands.observe import open_site_session
+    from rrun.common.session import endpoint_modules
+    from rrun.drivers.base import load_driver
+    from rrun.sites.tables import load_site_file
+
+    holder, rows, sessions, shut = str(uuid.uuid4()), [], {}, {}
+
+    def lease(action):
+        request = {"site": site_key, "holder": holder, "action": action, "lease_seconds": 600}
+        _result(client.lease("observe.lock", request))
+
+    def release():
+        try:
+            lease("release")
+        except Exception as exc:
+            if getattr(exc, "code", None) in HANDOVER_ERRORS:
+                raise
+
+    with ExitStack() as stack:
+        stack.callback(release)
+        for run_id in run_ids:
+            row = {"run_id": run_id, "seals_recorded": [], "seal_jobs_submitted": [], "direct_seals": [], "scratch": []}
+            try:
+                context = _result(client.query("clean.context", {"run_id": run_id}))
+                described = context["own"]
+                site_file = load_site_file(site_key, config=config)
+                several, own = bool(getattr(site_file, "accounts", ())), site_file.site["user"]
+                account = described["account"] or own
+                # No session may be asked about a run of an account that left the site file, and nothing waits for it.
+                if account not in (site_file.accounts if several else (own,)):
+                    continue
+                driver = load_driver(site_file.tables["scheduler"]["driver"])(
+                    site_key, capabilities=site_file.tables["capabilities"]
+                )
+                if account in shut:
+                    raise RuntimeError(shut[account])
+                if account not in sessions:
+                    try:
+                        view = load_site_file(site_key, config=config, account=account) if several else site_file
+                        opened = open_site_session(
+                            view,
+                            config,
+                            package=endpoint.__name__,
+                            modules=endpoint_modules(endpoint),
+                            ops=sorted(set(driver.endpoint_modules) | {"cleanup", "readers", "reconcile", "submit"}),
+                        )
+                        sessions[account] = view, stack.enter_context(opened)
+                    except Exception as exc:
+                        shut[account] = str(exc) or type(exc).__name__
+                        raise
+                view, session = sessions[account]
+                lease("acquire")
+                found = _check_abandoned(
+                    view, session, driver, described, context["store_id"], plan=False, seal_jobs=True
+                )
+                if found.get("gone"):
+                    continue
+                if found["reason"] is not None:
+                    row["waiting"] = found["reason"]
+                else:
+                    resolved = _result(client.query("run.resolve", {"handle": run_id, "project_id": None}))
+                    directory = described["run_directory"]
+                    if resolved["run"]["outputs_state"] == "open":
+                        seal = record_latest_seal(client, session, run_id, directory, timeout, holder)
+                        if seal is not None:
+                            if seal["recorded"]:
+                                row["seals_recorded"].append(seal)
+                        elif _result(client.query("reconcile.receipt_status", {"run_id": run_id}))["receipt_number"]:
+                            # Its seal history rules out --discard-unsealed, so only a new seal lets it be cleaned.
+                            _supply_into_row(
+                                client, session, resolved, view, driver, holder, timeout, row, stopped=True
+                            )
+                            if "seal_pending" in row:
+                                row["waiting"] = "seal job {name}: {reason}".format(**row["seal_pending"])
+                    if recover_scratch:
+                        inspected = session.request("reconcile_inspect", {"run_directory": directory}, timeout=timeout)
+                        _recover_targets(client, session, resolved, inspected, view, driver, holder, timeout, row)
+            except Exception as exc:
+                if getattr(exc, "code", None) in HANDOVER_ERRORS:
+                    raise
+                row["waiting"] = str(exc) or type(exc).__name__
+            rows.append(row)
+    return rows
+
+
 def reconcile_sites(client, config, *, site=None, run_ids=None, bare_jobs=(), recover_scratch=True, timeout=120):
     """Flush once, then reconcile sites concurrently under their store leases."""
     from concurrent.futures import ThreadPoolExecutor
     from datetime import datetime, timezone
-    import fnmatch
     import uuid
 
     import rrun.endpoint as endpoint
     from rrun.commands.observe import _run_site, open_site_session
-    from rrun.common.output import stamp_observed
+    from rrun.common.output import SESSION_ERRORS, ToolError, stamp_observed
     from rrun.common.session import endpoint_modules
     from rrun.drivers.base import load_driver
     from rrun.sites.tables import load_site_file
@@ -159,7 +321,12 @@ def reconcile_sites(client, config, *, site=None, run_ids=None, bare_jobs=(), re
     if flush.stopped_code in HANDOVER_ERRORS:
         _result({"ok": False, "error": flush.stopped_error})
     flushed = sum(1 for disposition, _ in flush.results.values() if disposition == "applied")
-    rows = _result(client.query("reconcile.runs", {"site": site}))["runs"]
+    listed = _result(client.query("reconcile.runs", {"site": site}))
+    rows = listed["runs"]
+    # A caller that names runs is done with an abandoned one. A store one version older lists none.
+    abandoned = {}
+    for row in listed.get("abandoned", []) if run_ids is None else []:
+        abandoned.setdefault(row["site_key"], []).append(row["run_id"])
     if run_ids is not None:
         allowed = set(run_ids)
         rows = [row for row in rows if row["run_id"] in allowed]
@@ -179,55 +346,84 @@ def reconcile_sites(client, config, *, site=None, run_ids=None, bare_jobs=(), re
         result = {"checked": False, "reason": None, "runs": []}
         holder = str(uuid.uuid4())
         locked = False
+        several, names, failed, refused, gone = False, [], {}, {}, set()
+        ends_site = (*HANDOVER_ERRORS, "reconcile_busy", "reconcile_lock_lost")
+
+        @contextmanager
+        def of_account(name):
+            """With several accounts, one that fails is recorded and the others go on."""
+            try:
+                yield
+            except Exception as exc:
+                if not several or getattr(exc, "code", None) in ends_site:
+                    raise
+                failed.setdefault(name, str(exc) or type(exc).__name__)
+
+        def add_row(run_id):
+            row = {"run_id": run_id, "seals_recorded": [], "seal_jobs_submitted": [], "direct_seals": [], "scratch": []}
+            result["runs"].append(row)
+            return row
+
+        def refuse(name, row, exc):
+            """Record what kept one run of an account from being settled, while its other runs go on."""
+            row["error"] = str(exc) or type(exc).__name__
+            refused.setdefault(name, []).append("run {}: {}".format(row["run_id"], row["error"]))
+
+        def reasons():
+            return "; ".join("account {}: {}".format(*item) for item in sorted(failed.items()))
+
         try:
             site_file = load_site_file(site_key, config=config)
+            several, own = bool(getattr(site_file, "accounts", ())), site_file.site["user"]
             driver = load_driver(site_file.tables["scheduler"]["driver"])(
                 site_key, capabilities=site_file.tables["capabilities"]
             )
             _result(client.lease("observe.lock", {"site": site_key, "holder": holder, "lease_seconds": 600}))
             locked = True
-            with open_site_session(
-                site_file,
-                config,
-                package=endpoint.__name__,
-                modules=endpoint_modules(endpoint),
-                ops=sorted(set(driver.endpoint_modules) | {"reconcile", "submit"}),
-            ) as session:
-                # Inspect all outstanding receipts before any observation or recovery write.
-                inspected = {}
-                for run_id in ids:
-                    resolved = _result(client.query("run.submission", {"handle": run_id, "project_id": None}))
-                    run = resolved["run"]
-                    if run["account"] is not None and session.hello["user"] != run["account"]:
-                        raise ValueError("site account differs from the frozen run account")
-                    patterns = resolved["submission"]["hostnames"]
-                    if patterns and not any(
-                        fnmatch.fnmatchcase(session.hello["host"], pattern) for pattern in patterns
-                    ):
-                        raise ValueError("site hostname differs from the frozen run hostnames")
-                    inspected[run_id] = session.request(
-                        "reconcile_inspect", {"run_directory": resolved["run"]["run_directory"]}, timeout=timeout
-                    )
-                    if inspected[run_id]["driver"] and inspected[run_id]["driver"] != driver.name:
-                        raise ValueError("site driver differs from the frozen run driver")
-                    known = {job["job_name"] for job in resolved["jobs"]}
-                    for submission in inspected[run_id]["seal_submissions"]:
-                        if submission["name"] in known or "error" in submission:
-                            continue
-                        try:
-                            submission["lookup"] = session.request(
-                                "reconcile_find_seal",
-                                {
-                                    "run_directory": run["run_directory"],
-                                    "run_id": run_id,
-                                    "driver": driver.name,
-                                    "name": submission["name"],
-                                    "commands": driver.commands,
-                                },
-                                timeout=timeout,
+            records = {}
+            for run_id in ids:
+                records[run_id] = _result(client.query("run.submission", {"handle": run_id, "project_id": None}))
+            account_of = {run_id: records[run_id]["run"]["account"] or own for run_id in ids}
+            known = site_file.accounts if several else (own,)
+            # No session may be asked about a run of an account that left the site file. Once sealed, such a run leaves
+            # nothing unfinished, so it counts only for a caller that asks about it by name.
+            gone = {
+                account_of[run_id]
+                for run_id in ids
+                if account_of[run_id] not in known
+                and (run_ids is not None or records[run_id]["run"]["outputs_state"] == "open")
+            }
+            failed.update(dict.fromkeys(gone, "the frozen run account is no longer in the site file"))
+            ids = [run_id for run_id in ids if account_of[run_id] in known]
+            names = sorted({account_of[run_id] for run_id in ids} | ({own} if bare or not (ids or gone) else set()))
+            with ExitStack() as stack:
+                views, sessions, inspected = {}, {}, {}
+                # Inspect every run before any observation or recovery write; leave out one whose files cannot be read.
+                for name in names:
+                    with of_account(name):
+                        views[name] = load_site_file(site_key, config=config, account=name) if several else site_file
+                        session = stack.enter_context(
+                            open_site_session(
+                                views[name],
+                                config,
+                                package=endpoint.__name__,
+                                modules=endpoint_modules(endpoint),
+                                ops=sorted(set(driver.endpoint_modules) | {"reconcile", "submit"}),
                             )
-                        except Exception as exc:
-                            submission["lookup"] = {"status": "unknown", "reason": str(exc)}
+                        )
+                        for run_id in ids:
+                            if account_of[run_id] != name:
+                                continue
+                            try:
+                                inspected[run_id] = _inspect_run(session, records[run_id], run_id, driver, timeout)
+                            except ToolError as exc:
+                                # These codes are about the session; any other is the endpoint's answer about this run.
+                                if exc.code in SESSION_ERRORS:
+                                    raise
+                                refuse(name, add_row(run_id), exc)
+                        sessions[name] = session
+                if not sessions:
+                    raise RuntimeError(reasons())
                 observation = _run_site(
                     client,
                     config,
@@ -237,67 +433,50 @@ def reconcile_sites(client, config, *, site=None, run_ids=None, bare_jobs=(), re
                     datetime.now(timezone.utc),
                     timeout,
                     holder=holder,
-                    session=session,
+                    **({"sessions": sessions} if several else {"session": sessions[own]}),
                 )
-                if observation["status"] in ("failed", "busy"):
+                asked = observation.get("accounts", {})
+                for name, reason in asked.items():
+                    if reason is not None:
+                        failed.setdefault(name, reason)
+                # Where every account that was asked failed, one that had nothing to ask still goes on.
+                go_on = asked and None not in asked.values() and set(names) - set(failed)
+                if observation["status"] == "busy" or (observation["status"] == "failed" and not go_on):
                     raise RuntimeError(observation.get("reason", "site observation failed"))
                 if bare:
                     result["bare"] = observation.get("bare", {})
                 for run_id in ids:
-                    _result(
-                        client.lease(
-                            "observe.lock",
-                            {"site": site_key, "holder": holder, "action": "renew", "lease_seconds": 600},
+                    name = account_of[run_id]
+                    if name in failed or run_id not in inspected:
+                        continue
+                    session, view = sessions[name], views[name]
+                    with of_account(name):
+                        _result(
+                            client.lease(
+                                "observe.lock",
+                                {"site": site_key, "holder": holder, "action": "renew", "lease_seconds": 600},
+                            )
                         )
-                    )
-                    resolved = _result(client.query("run.resolve", {"handle": run_id, "project_id": None}))
-                    row = {
-                        "run_id": run_id,
-                        "seals_recorded": [],
-                        "seal_jobs_submitted": [],
-                        "direct_seals": [],
-                        "scratch": [],
-                    }
-                    result["runs"].append(row)
-                    orphan = _recover_seal_submissions(
-                        client, session, resolved, inspected[run_id], driver, holder, timeout
-                    )
-                    if orphan:
-                        row["seal_pending"] = orphan
-                    elif inspected[run_id]["seal_submissions"]:
-                        resolved = _result(client.query("run.resolve", {"handle": run_id, "project_id": None}))
-                    if resolved["run"]["outputs_state"] == "open" and not orphan:
-                        seal = record_latest_seal(
-                            client, session, run_id, resolved["run"]["run_directory"], timeout, holder
-                        )
-                        if seal is not None:
-                            if seal["recorded"]:
-                                row["seals_recorded"].append(seal)
-                        else:
-                            supply = supply_missing_seal(client, session, resolved, site_file, driver, holder, timeout)
-                            if supply["status"] in ("sealed", "existing"):
-                                if supply["status"] == "sealed":
-                                    row["direct_seals"].append(
-                                        {
-                                            "seal_number": supply["seal"]["seal_number"],
-                                            "digest": supply["seal"]["digest"],
-                                        }
-                                    )
-                                if supply["seal"] and supply["seal"]["recorded"]:
-                                    row["seals_recorded"].append(supply["seal"])
-                            elif supply["status"] == "submitted" and supply["created"]:
-                                row["seal_jobs_submitted"].append({"name": supply["name"], "id": supply["id"]})
-                            elif supply["status"] == "seal_unknown":
-                                row["seal_pending"] = supply
-                    if recover_scratch:
-                        _recover_targets(
-                            client, session, resolved, inspected[run_id], site_file, driver, holder, timeout, row
-                        )
-            result["checked"] = True
+                        row = add_row(run_id)
+                        try:
+                            _settle_run(
+                                client, session, inspected[run_id], view, driver, holder, recover_scratch, timeout, row
+                            )
+                        except Exception as exc:
+                            if getattr(exc, "code", None) in ends_site:
+                                raise
+                            refuse(name, row, exc)
+            for name, errors in refused.items():
+                failed[name] = "; ".join([*errors, failed[name]] if name in failed else errors)
+            result["checked"] = not failed
+            if failed:
+                result["reason"] = reasons() if several or gone else failed[own]
         except Exception as exc:
             if getattr(exc, "code", None) in HANDOVER_ERRORS:
                 raise
             result["reason"] = str(exc) or type(exc).__name__
+            for name in names:
+                failed.setdefault(name, result["reason"])
             if getattr(exc, "code", None) == "reconcile_busy":
                 result["status"] = "busy"
         finally:
@@ -309,10 +488,26 @@ def reconcile_sites(client, config, *, site=None, run_ids=None, bare_jobs=(), re
                         raise
                     result["checked"] = False
                     result["reason"] = "lease release failed: " + str(exc)
+        if several or gone:
+            result["accounts"] = {
+                name: {"checked": name not in failed, "reason": failed.get(name)} for name in sorted(gone.union(names))
+            }
         return result
 
-    with ThreadPoolExecutor(max_workers=max(1, len(groups))) as pool:
-        futures = {name: pool.submit(run_site, name, group) for name, group in groups.items()}
+    def visit(site_key):
+        # A site with nothing but abandoned runs is not checked as a whole, as nothing on it can be left incomplete.
+        if site_key in groups:
+            result = run_site(site_key, groups[site_key])
+        else:
+            result = {"checked": True, "reason": None, "runs": []}
+        if site_key in abandoned:
+            given_up = abandoned[site_key]
+            result["runs"] += _settle_abandoned(client, config, site_key, given_up, recover_scratch, timeout)
+        return result
+
+    keys = [*groups, *(key for key in abandoned if key not in groups)]
+    with ThreadPoolExecutor(max_workers=max(1, len(keys))) as pool:
+        futures = {name: pool.submit(visit, name) for name in keys}
         sites = {name: future.result() for name, future in futures.items()}
     from rrun.notify import deliver
 
@@ -434,21 +629,29 @@ def add_commands(commands, options):
 def _recover_targets(client, session, resolved, inspected, site, driver, holder, timeout, row):
     import rrun.endpoint as endpoint
     from rrun.common.session import endpoint_modules
-    from rrun.common.sites import ABSENT
 
     run = resolved["run"]
     for item in inspected["cleanup"]:
         receipt = item.get("receipt", {})
-        path = receipt.get("scratch_path")
+        status = receipt.get("state")
+        # The job ended while it created its scratch folder: the path, if there is one, is in the owner record.
+        interrupted = status == "pending" and "scratch_path" in receipt and receipt["scratch_path"] is None
+        path = item.get("owner_path") if interrupted else receipt.get("scratch_path")
         if "error" in item:
             outcome = {"attempt": item["attempt"], "state": "pending", "reason": item["error"]}
-        elif receipt.get("state") == "removed":
+        elif status == "removed":
             outcome = {
                 "attempt": item["attempt"],
                 "state": "removed",
                 "reason": receipt.get("reason", "cleanup receipt confirms removal"),
             }
-        elif receipt.get("state") != "pending" or not isinstance(path, str):
+        elif status == "not_created":
+            outcome = {
+                "attempt": item["attempt"],
+                "state": "not_created",
+                "reason": receipt.get("reason", "nothing was created"),
+            }
+        elif status != "pending" or not (isinstance(path, str) or (interrupted and "owner_path" not in item)):
             outcome = {
                 "attempt": item["attempt"],
                 "state": "pending",
@@ -497,30 +700,39 @@ def _recover_targets(client, session, resolved, inspected, site, driver, holder,
                 "since": run["registered_at"][:19],
                 "commands": driver.commands,
             }
-            if inspected["node_local"] and driver.name == "slurm":
-                if site.tables["capabilities"].get("node_scratch", ABSENT) is ABSENT:
-                    outcome = {
-                        "attempt": item["attempt"],
-                        "state": "pending",
-                        "reason": "site does not allow node-local recovery",
-                    }
-                else:
-                    args["program"] = endpoint_modules(endpoint)["reconcile"]
-                    args["python"] = session.request(
-                        "resolve_program", {"python": site.ssh["python"]}, timeout=timeout
-                    )["python"]
-                    try:
-                        outcome = session.request("reconcile_node_recovery", args, timeout=timeout)
-                    except Exception as exc:
-                        outcome = {"state": "pending", "reason": str(exc)}
-                    outcome["attempt"] = item["attempt"]
+            if driver.name == "direct":
+                args["host"] = run["host_seen"]
+            # Only where a job's ID was never recorded, so that a recovery job submitted earlier keeps its script.
+            if run["launch_state"] == "abandoned" and any(
+                job["role"] != "seal" and not job["scheduler_job_id"] for job in resolved["jobs"]
+            ):
+                args["abandoned"] = True
+            # Without an outside owner record there is no node to send a job to, and no folder left to look for.
+            if inspected["node_local"] and driver.name == "slurm" and "owner_path" in item:
+                modules = endpoint_modules(endpoint)
+                args["program"], args["launcher"] = modules["reconcile"], modules["launcher"]
+                args["python"] = session.request("resolve_program", {"python": site.ssh["python"]}, timeout=timeout)[
+                    "python"
+                ]
+                try:
+                    outcome = session.request("reconcile_node_recovery", args, timeout=timeout)
+                except Exception as exc:
+                    outcome = {"state": "pending", "reason": str(exc)}
+                outcome["attempt"] = item["attempt"]
             else:
                 if inspected["node_local"]:
                     args["on_node"] = True
                 outcome = session.request("reconcile_recover_shared", args, timeout=timeout)
         outcome["path"] = path
         row["scratch"].append(outcome)
-        if isinstance(path, str) and path.startswith("/"):
+        # The store lists no target for a folder that may never have existed, since clean would then wait for it.
+        # Nor does it while the kind is unknown: no plan of clean would match a row of the wrong kind.
+        if (
+            inspected["node_local"] is not None
+            and isinstance(path, str)
+            and path.startswith("/")
+            and not (interrupted and outcome["state"] != "removed")
+        ):
             _result(
                 client.write(
                     "reconcile.cleanup",

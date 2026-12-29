@@ -74,7 +74,7 @@ def observation_jobs(
 
     moment = parse_time(now)
     rows = connection.execute(
-        "SELECT j.*, r.site_key, r.run_directory, r.run_root FROM jobs j "
+        "SELECT j.*, r.site_key, r.run_directory, r.run_root, r.account FROM jobs j "
         "JOIN runs r ON r.run_id = j.run_id WHERE r.site_key = ? AND j.scheduler_job_id IS NOT NULL "
         "ORDER BY j.run_id, j.ordinal",
         (site,),
@@ -309,6 +309,27 @@ def inspection_run(connection: sqlite3.Connection, handle: str, project_id: str 
                     remaining=remaining,
                 )
     raise LedgerError("run_not_found", "no run matches handle {!r}".format(original_handle), handle=original_handle)
+
+
+def replaced_by(connection: sqlite3.Connection, runs: list) -> dict[str, list[str]]:
+    """Map each of these run rows to the runs of its project whose stored spec names it in replaces, oldest first."""
+    found: dict[str, list[str]] = {row["run_id"]: [] for row in runs}
+    projects = {row["run_id"]: row["project_id"] for row in runs}
+    if not projects:
+        return found
+    wanted = sorted(set(projects.values()))
+    # One query for all the runs asked about. instr is a cheap filter, so only specs that replace a run are parsed.
+    for row in connection.execute(
+        "SELECT r.run_id, r.project_id, s.spec_text FROM runs r JOIN run_specs s ON s.run_id=r.run_id "
+        "WHERE r.project_id IN ({}) AND instr(s.spec_text, ?)>0 ORDER BY r.registered_at, r.run_id".format(
+            ",".join("?" * len(wanted))
+        ),
+        (*wanted, '"replaces":"'),
+    ):
+        older = json.loads(row["spec_text"]).get("replaces")
+        if projects.get(older) == row["project_id"]:
+            found[older].append(row["run_id"])
+    return found
 
 
 def inspection_runs_page(

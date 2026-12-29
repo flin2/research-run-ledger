@@ -73,14 +73,30 @@ def test_login_comes_from_process_user_id_not_environment(monkeypatch):
 def test_actor_flag_takes_precedence_over_environment():
     actor = current_actor(
         flag="tool=flag,model=chosen",
-        env={ACTOR_ENV: "tool=environment,session=ignored"},
+        env={ACTOR_ENV: "tool=environment,session=kept"},
         stdin=_Stdin(False),
     )
 
     assert actor["kind"] == "agent"
     assert actor["tool"] == "flag"
-    assert actor["session"] is None
+    assert actor["session"] == "kept"
     assert actor["model"] == "chosen"
+
+
+@pytest.mark.parametrize(
+    ("flag", "variable", "items"),
+    [
+        (None, None, ("agent", "codex", "thread", None)),
+        ("model=m", None, ("agent", "codex", "thread", "m")),
+        ("session=flag", "tool=batch,session=variable,model=v", ("agent", "batch", "flag", "v")),
+        (None, "kind=system", ("system", "codex", "thread", None)),
+    ],
+)
+def test_given_items_replace_detected_ones_one_by_one(flag, variable, items):
+    env = {} if variable is None else {ACTOR_ENV: variable}
+    actor = current_actor(flag=flag, env=env, stdin=_Stdin(True), detected={"tool": "codex", "session": "thread"})
+
+    assert tuple(actor[key] for key in ("kind", "tool", "session", "model")) == items
 
 
 @pytest.mark.parametrize(

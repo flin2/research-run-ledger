@@ -13,6 +13,8 @@ import subprocess
 import sys
 
 from docs_examples_test import EXAMPLES
+from docs_reference_test import keys, section
+from rrun.endpoint.launcher import _JOB_DEVICES, _JOB_PREFIXES
 
 
 def test_quickstart(tmp_path, scheduler, monkeypatch):
@@ -22,8 +24,6 @@ def test_quickstart(tmp_path, scheduler, monkeypatch):
     backup.mkdir()
     root = tmp_path / "site-runs"
     root.mkdir()
-    scratch = tmp_path / "site-scratch"
-    scratch.mkdir()
     user = pwd.getpwuid(os.getuid()).pw_name
     config = examples / "config.toml"
     config.write_text(config.read_text().replace("/mnt/backup-disk/rrun", str(backup)))
@@ -35,7 +35,6 @@ def test_quickstart(tmp_path, scheduler, monkeypatch):
         ('alias = "example-cluster"', 'alias = "local"'),
         ('"/usr/bin/python3"', json.dumps(sys.executable)),
         ('"/scratch/$USER/rrun"', json.dumps(str(root))),
-        ('"/scratch/$USER/rrun-scratch"', json.dumps(str(scratch))),
     ):
         edited = edited.replace(placeholder, value)
     site.write_text(edited)
@@ -73,6 +72,7 @@ def test_quickstart(tmp_path, scheduler, monkeypatch):
     (output,) = (project / "runs").glob("*/output/hello.txt")
     assert output.read_text() == "Hello from the run\n"
     assert (output.parents[1] / "run-card.json").is_file()
+    check_payload_variables(output.parents[1] / "logs")
     store = subprocess.run(
         ["rrun", "--ledger", "default", "show", "./hello", "--json"],
         cwd=project,
@@ -91,3 +91,21 @@ def test_quickstart(tmp_path, scheduler, monkeypatch):
     (managed,) = json.loads(ledgers.stdout)["result"]["items"]
     assert managed["name"] == "example-project"
     assert managed["run_count"] == 0
+
+
+def check_payload_variables(logs):
+    """Compare what the quick start's payload got with what runs.md says a payload gets."""
+    (listing,) = logs.glob("*.env")
+    got = dict(line.split("=", 1) for line in listing.read_text().splitlines())
+    scheduler = {name for name in got if name.startswith(_JOB_PREFIXES) or name in _JOB_DEVICES}
+    documented = keys("runs.md", "### Folders", "Variable") | keys("runs.md", "### Other variables", "Variable")
+    assert set(got) - scheduler == documented | {"HOME", "USER", "LOGNAME", "SHELL", "PATH"}
+    assert json.loads(got["PATH"]) == "/usr/local/bin:/usr/bin:/bin"
+    text = section("runs.md", "### Environment")
+    for name in (
+        *_JOB_DEVICES,
+        *(prefix + "*" for prefix in _JOB_PREFIXES),
+        "SLURM_JWT",
+        "/usr/local/bin:/usr/bin:/bin",
+    ):
+        assert f"`{name}`" in text, name

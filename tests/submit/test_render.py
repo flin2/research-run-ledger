@@ -51,7 +51,10 @@ def test_direct_render(job):
     assert "--setenv=RRUN_DIRECT_JOB_ID={direct_job_id}" in result["argv"]
 
 
-@pytest.mark.parametrize("module,key", [(slurm, "queue"), (torque, "partition"), (direct, "nodes")])
+@pytest.mark.parametrize(
+    "module,key",
+    [(slurm, "queue"), (torque, "partition"), (direct, "nodes"), (torque, "exclude_nodes"), (direct, "only_nodes")],
+)
 def test_unexpressible_resource_refused(module, key):
     job = {"name": "main", "resources": {key: "x"}, "after": {}}
     with pytest.raises(LedgerError, match=key) as exc:

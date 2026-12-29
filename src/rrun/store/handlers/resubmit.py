@@ -9,7 +9,7 @@ from rrun.codes import LedgerError
 from rrun.model.outcome import aggregate_jobs
 from rrun.store.handlers import headline
 from rrun.store.handlers.ownership import require_owner
-from rrun.store.handlers.submission import _record_receipts, _reject_jobs, _run, _text
+from rrun.store.handlers.submission import _record_receipts, _refresh_jobs, _reject_jobs, _run, _text
 
 
 def _missing_array_task(spec, outcomes):
@@ -48,7 +48,7 @@ def current_outcomes(conn, run_id):
             current[original][None] = job["outcome"] or "pending"
         elif job["role"] == "retry":
             for index in map(int, job["array_spec"].split(",")):
-                current[original][index] = outcomes.get(index, "pending")
+                current[original][index] = outcomes.get(index, "unknown" if job["outcome"] == "unknown" else "pending")
         else:
             current[original].update(outcomes)
             if _missing_array_task(job["array_spec"], outcomes):
@@ -171,9 +171,12 @@ def register(ctx, args):
 
 
 def record(ctx, args):
-    """Record a batch's scheduler receipts and any confirmed rejection atomically."""
+    """Record a batch's scheduler receipts and where its submission stopped, if it did, atomically.
+
+    ``rejection`` names a job that the scheduler refused, ``unknown`` one that it was asked for and does not know.
+    """
     fields = {"run_id", "number", "jobs"}
-    if set(args) not in (fields, fields | {"rejection"}):
+    if set(args) not in (fields, fields | {"rejection"}, fields | {"unknown"}):
         raise ValueError("invalid resubmit receipts")
     run_id = args["run_id"]
     run = _run(ctx, run_id)
@@ -186,18 +189,27 @@ def record(ctx, args):
     if batch is None:
         raise ValueError("unknown resubmit batch")
     planned = [job["name"] for job in batch["jobs"]]
-    if "rejection" in args:
-        rejection = args["rejection"]
-        if not isinstance(rejection, dict) or set(rejection) != {"job", "reason"} or rejection["job"] not in planned:
-            raise ValueError("invalid retry rejection")
-        reason = _text(rejection["reason"], "reason")
-        index = planned.index(rejection["job"])
-        _record_receipts(ctx, run_id, args["jobs"], set(planned[:index]))
-        _reject_jobs(ctx, run_id, planned[index:], reason)
-        kind = "resubmit.rejected"
-    else:
+    if set(args) == fields:
         _record_receipts(ctx, run_id, args["jobs"], set(planned))
         kind = "resubmit.submitted"
+    else:
+        stopped = args["rejection" if "rejection" in args else "unknown"]
+        if not isinstance(stopped, dict) or set(stopped) != {"job", "reason"} or stopped["job"] not in planned:
+            raise ValueError("invalid end of a retry submission")
+        reason = _text(stopped["reason"], "reason")
+        index = planned.index(stopped["job"])
+        _record_receipts(ctx, run_id, args["jobs"], set(planned[:index]))
+        if "rejection" in args:
+            _reject_jobs(ctx, run_id, planned[index:], reason)
+            kind = "resubmit.rejected"
+        else:
+            # A later resubmit continues the batch, since these jobs still have no ID.
+            ctx.connection.executemany(
+                "UPDATE jobs SET outcome='unknown' WHERE run_id=? AND job_name=? AND scheduler_job_id IS NULL",
+                [(run_id, name) for name in planned[index:]],
+            )
+            kind = "resubmit.unknown"
+    _refresh_jobs(ctx, run_id)
     ctx.event(kind=kind, run_id=run_id, detail={key: val for key, val in args.items() if key != "run_id"})
     headline.changed(ctx, run)
     return {**args, "observed_at": ctx.at}

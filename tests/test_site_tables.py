@@ -41,7 +41,10 @@ def test_sample(profile):
     assert site.tables["storage"] == {
         "root": "/scratch/$USER/runs",
         "scratch": {"default": "/scratch/$USER/tmp", "fast": "/fast/$USER/tmp"},
+        "cache": {},
         "resolver": ABSENT,
+        "machine": ABSENT,
+        "needs_min_free": ABSENT,
     }
     assert site.tables["submit"]["defaults"]["partition"] == "general"
     assert site.tables["submit"]["defaults"]["nodes"] == site.tables["submit"]["defaults"]["tasks"] == 1
@@ -52,6 +55,7 @@ def test_sample(profile):
         "node_scratch": "/tmp/run-$USER",
         "terminal_record_seconds": 0,
         "quota_command": "quota -s",
+        "quota_free_command": ABSENT,
         "attest_writers_stopped": False,
     }
     assert site.tables["seal"]["job"]["cpus"] == 1
@@ -77,6 +81,50 @@ def test_unknown_site_keys(profile, table):
     path.write_text(text)
     with pytest.raises(ToolError, match=r"cluster1\.toml:.*unknown"):
         load_site_file("cluster1", config=config)
+
+
+def test_env_table(profile):
+    path, config = profile
+    original = path.read_text()
+    path.write_text(original + '\n[env]\nPATH = "$HOME/bin:/usr/bin"\n')
+    assert load_site_file("cluster1", config=config).tables["env"] == {"PATH": "$HOME/bin:/usr/bin"}
+    path.write_text(original + '\n[env]\nPATH = "$PATH:/usr/bin"\n')
+    with pytest.raises(ToolError, match=r"cluster1\.toml: env\.PATH") as caught:
+        load_site_file("cluster1", config=config)
+    assert caught.value.code == "config_invalid"
+
+
+@pytest.mark.parametrize(
+    ("table", "line", "key"),
+    [
+        ("storage.scratch", 'run = "${DIR_RUN}/scratch/tmp"', None),
+        ("storage.scratch", 'run = "$DIR_RUN/elsewhere"', "storage.scratch.run"),
+        ("storage.cache", 'run = "$DIR_RUN/scratch/tmp"', "storage.cache.run"),
+        ("storage.scratch", 'node = "/scratch"', "storage.scratch.node"),
+        ("storage", 'machine = ""', "storage.machine"),
+        ("storage", 'needs_min_free = ["fast", "node", "other"]', "storage.needs_min_free"),
+        ("capabilities", "quota_free_command = []", "capabilities.quota_free_command"),
+    ],
+)
+def test_scratch_settings(profile, table, line, key):
+    path, config = profile
+    text = path.read_text()
+    start = text.index("scratch = {")
+    text = text[:start] + text[text.index("\n", start) + 1 :]
+    text += '\n[storage.scratch]\nfast = "/fast/$USER/tmp"\n'
+    if table == "storage.scratch":
+        text += line + "\n"
+    elif table == "storage.cache":
+        text += "[storage.cache]\n" + line + "\n"
+    else:
+        text = text.replace(f"[{table}]\n", f"[{table}]\n{line}\n", 1)
+    path.write_text(text)
+    if key is None:
+        assert load_site_file("cluster1", config=config).tables["storage"]["scratch"]["run"]
+        return
+    with pytest.raises(ToolError) as caught:
+        load_site_file("cluster1", config=config)
+    assert caught.value.message.startswith(f"cluster1.toml: {key} "), caught.value.message
 
 
 def test_transfer_site_must_be_a_site_key(profile):
@@ -126,6 +174,8 @@ def test_resolver_output():
         '{"root":" /runs/$USER ", "scratch":{"fast":" /fast/$USER "}}', source="resolver command"
     )
     assert result == {"root": " /runs/$USER ", "scratch": {"fast": " /fast/$USER "}, "resolver": ABSENT}
+    cached = parse_resolver_output('{"root":"/x","scratch":{},"cache":{"big":"/c"}}', source="resolver command")
+    assert cached["cache"] == {"big": "/c"}
     for text in (
         "{",
         "{}",
@@ -169,6 +219,14 @@ def test_empty_resolver_storage_paths_and_place_names(root, scratch, key):
         parse_resolver_output(json.dumps({"root": root, "scratch": scratch}), source=source)
     assert caught.value.code == "config_invalid"
     assert caught.value.message.startswith(f"{source}: {key} ")
+
+
+def test_an_account_that_a_site_with_one_account_does_not_have(profile):
+    _, config = profile
+    own = load_site_file("cluster1", config=config).site["user"]
+    assert load_site_file("cluster1", config=config, account=own).site["user"] == own
+    with pytest.raises(ToolError, match=f"no account 'other'; the site has {own}"):
+        load_site_file("cluster1", config=config, account="other")
 
 
 @pytest.mark.parametrize("command", ["[]", '["", "--json"]'])

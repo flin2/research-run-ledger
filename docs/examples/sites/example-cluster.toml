@@ -15,7 +15,8 @@ driver = "slurm"
 
 [storage]
 root = "/scratch/$USER/rrun"
-scratch = { default = "/scratch/$USER/rrun-scratch" }
+# Scratch in the run folder needs nothing else. docs/sites.md lists the other places.
+scratch = { default = "$DIR_RUN/scratch/tmp" }
 
 [submit.defaults]
 partition = "general"

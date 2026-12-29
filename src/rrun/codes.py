@@ -300,7 +300,11 @@ register("clean_outputs_open", REFUSED, fix="seal the run outputs")
 register("clean_discard_unsealed_unavailable", REFUSED, fix="omit --discard-unsealed")
 register("clean_not_retrieved", REFUSED, fix="fetch the current seal or mark it not needed")
 register("clean_manifest_on_store", REFUSED, fix="retain the sealed manifest on another host")
-register("clean_checkpoint_held", REFUSED, fix="wait for dependent runs to stop or abandon them")
+register(
+    "clean_checkpoint_held",
+    REFUSED,
+    fix="wait for the dependent runs to end; an abandoned one holds until the scheduler no longer has its jobs",
+)
 register("clean_pinned", REFUSED, fix="unpin the run")
 register("clean_site_data_unavailable", REFUSED, fix="inspect the site data state")
 register("clean_refused", REFUSED, fix="resolve the listed cleanup blockers and retry")

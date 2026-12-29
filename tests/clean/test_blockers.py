@@ -167,7 +167,30 @@ def test_checkpoint_hold(db):
     )
     assert codes(db) == set()
     db.execute("UPDATE jobs SET outcome = 'running' WHERE run_id = 'reader'")
+    shown = {"released": ["reader"], "held": {}}
+    # What the site showed counts for an abandoned run only.
+    assert codes(db, readers=shown) == {"clean_checkpoint_held"}
     db.execute("UPDATE runs SET launch_state = 'abandoned', abandon_reason = 'test' WHERE run_id = 'reader'")
+    assert codes(db) == {"clean_checkpoint_held"}
+    assert codes(db, readers=shown) == set()
+    (held,) = clean.blockers(
+        db,
+        "r",
+        actor_id=1,
+        takeover=None,
+        attest_required=True,
+        attestation="stopped",
+        observation=None,
+        scratch_issues=[],
+        now=AT,
+        readers={"released": [], "held": {"reader": "job job is in the queue as 7"}},
+    )
+    assert held["message"] == "checkpoint is held by: reader (abandoned: job job is in the queue as 7)"
+    # Its own cleanup releases it too, and so do finished jobs.
+    db.execute("UPDATE runs SET site_data_state = 'cleaned' WHERE run_id = 'reader'")
+    assert codes(db) == set()
+    db.execute("UPDATE runs SET site_data_state = 'present' WHERE run_id = 'reader'")
+    db.execute("UPDATE jobs SET outcome = 'cancelled' WHERE run_id = 'reader'")
     assert codes(db) == set()
 
 

@@ -268,13 +268,15 @@ def _prehello_error(
     return _session_tool_error(code, alias, message, fix=fix)
 
 
+def host_matches(host: object, patterns: list[str]) -> bool:
+    """Whether a host matches one of the patterns. Host names have no case."""
+    return isinstance(host, str) and any(fnmatch.fnmatchcase(host.lower(), pattern.lower()) for pattern in patterns)
+
+
 def _identity_mismatch(user: str, hostnames: list[str], hello: dict[str, Any]) -> ToolError | None:
     actual_user = hello.get("user")
     actual_host = hello.get("host")
-    host_matches = isinstance(actual_host, str) and any(
-        fnmatch.fnmatchcase(actual_host.lower(), pattern.lower()) for pattern in hostnames
-    )
-    if actual_user == user and host_matches:
+    if actual_user == user and host_matches(actual_host, hostnames):
         return None
     expected = f"user {user!r}, hostnames {hostnames!r}"
     seen = f"user {actual_user!r}, host {actual_host!r}"

@@ -182,6 +182,15 @@ def ls(args: Any) -> dict:
     return list_result(page["items"] + tail["items"], tail["cursor"])
 
 
+def render_list(result: dict) -> str:
+    """Mark a replaced run with one short line, and say nothing about the others."""
+    rows = [dict(row) for row in result["items"]]
+    for row in rows:
+        if row.pop("replaced_by", None):
+            row["replaced"] = "yes"
+    return render_result({**result, "items": rows})
+
+
 def _run_match(query, handle):
     try:
         return query("run.show", {"handle": handle})
@@ -347,7 +356,7 @@ def add_commands(subparsers: Any, options: Callable[[Any], None]) -> None:
     for name in ("mine", "stuck", "all"):
         parser.add_argument("--" + name, action="store_true")
     parser.add_argument("-n", "--limit", type=int, default=50)
-    parser.set_defaults(handler=ls, renderer=render_result)
+    parser.set_defaults(handler=ls, renderer=render_list)
     parser = subparsers.add_parser(
         "show", help="Show a saved run", epilog="rrun show ./hello\nrrun show ./hello --jobs"
     )

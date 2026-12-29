@@ -4,6 +4,7 @@
 
 from contextlib import closing
 import fcntl
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -51,9 +52,17 @@ from rrun.store.schema import format_time
 from rrun.store.serve import serve_main
 
 
+def detected_actor() -> dict[str, str] | None:
+    """Name the tool session that the first set [[actor.tool]] variable identifies."""
+    for entry in load_ledger_config().values["actor"]["tool"]:
+        if session := os.environ.get(entry["session_env"]):
+            return {"tool": entry["name"], "session": session}
+    return None
+
+
 def actor(flag: str | None) -> dict[str, str]:
     """Convert the caller identity into the store's actor fields."""
-    identity = current_actor(flag=flag)
+    identity = current_actor(flag=flag, detected=detected_actor())
     return {
         ("user" if key == "login" else key): value
         for key, value in identity.items()
@@ -126,14 +135,21 @@ def serve(args: Any) -> None:
 
 def _project(project: Any) -> dict[str, Any]:
     result = {**asdict(project), "root": str(project.root), "expect": list(project.expect)}
-    if project.ledger is None:
-        del result["ledger"]
+    for name in ("ledger", "scratch", "cache", "min_free"):
+        if getattr(project, name) is None:
+            del result[name]
+    if not project.default_ledger:
+        del result["default_ledger"]
     return result
 
 
 def project_init(args: Any) -> dict[str, Any]:
+    from rrun.commands import ledger as ledgers
+
     if args.site is not None and not args.site:
         raise ToolError("usage", "--site must not be empty", exit_class="usage")
+    if args.join == "default":
+        raise ToolError("usage", "use project init --default-ledger to select the default ledger", exit_class="usage")
     try:
         root = repository_root()
     except ValueError as exc:
@@ -142,15 +158,26 @@ def project_init(args: Any) -> dict[str, Any]:
     file = project_file(root)
     legacy = file.name == LEGACY_PROJECT_FILENAME
     existing = read_project(file) if file.exists() or file.is_symlink() else None
-    binding = existing.ledger if existing else None
+    flagged = args.own_ledger or args.join is not None or args.default_ledger
     selector = getattr(args, "ledger", None)
+    if existing is not None and not flagged and selector != "default":
+        ledgers.require_choice(config, existing)
+    prefers_own = existing is None and not flagged and config.values["store"]["new_projects"] == "own"
+    choosing = flagged or prefers_own
+    binding = existing.ledger if existing else None
     allowed = (binding.name, binding.directory_name) if binding else ("default",)
+    if selector is not None and choosing:
+        raise ToolError("usage", "project init takes no --ledger option when it makes the choice", exit_class="usage")
     if selector is not None and selector not in allowed:
         raise ToolError("usage", f"project init uses ledger {allowed[-1]!r}", exit_class="usage")
-    ledger = resolve_ledger(config, project=existing, use_project=existing is not None)
-    client = build_client(args, config, ledger)
+    client = None
+    if not choosing or (existing is not None and args.key not in (None, existing.key)):
+        ledger = resolve_ledger(config, project=existing, use_project=existing is not None)
+        client = build_client(args, config, ledger)
     if existing is None:
-        project = init_project(root, key=args.key, site=args.site)
+        # A ledger of its own is chosen once it exists, so a new file holds no choice until then.
+        central = not (args.own_ledger or args.join is not None or prefers_own)
+        project = init_project(root, key=args.key, site=args.site, default_ledger=central)
     else:
         project = existing
         if args.key is not None and args.key != project.key:
@@ -163,15 +190,27 @@ def project_init(args: Any) -> dict[str, Any]:
                 if lookup_error.code != "project_not_found":
                     raise
             project = rewrite_project_key(project, args.key)
-        elif legacy:
+        elif legacy and not choosing:
             migrate_project(project)
-        if legacy:
+        if legacy and not choosing:
             print(f"Remove {LEGACY_PROJECT_FILENAME}; this project now uses {PROJECT_FILENAME}.", file=sys.stderr)
     result = {"project": _project(project), "registration": None}
-    result["registration"] = _result(
-        client.write("project.register", {"project_id": project.id, "key": project.key}), result
-    )
-    return result
+    if not choosing:
+        result["registration"] = _result(
+            client.write("project.register", {"project_id": project.id, "key": project.key}), result
+        )
+        return result
+    try:
+        with ledgers.project_for_update(project.root) as current:
+            updated, choice = ledgers.choose(
+                args, config, current, join=args.join, default=args.default_ledger, new=existing is None
+            )
+    except LedgerError as exc:
+        exc.details.setdefault("result", result)
+        raise
+    if prefers_own and (hint := ledgers.parent_hint(updated)):
+        choice["instructions"].append(hint)
+    return {"project": _project(updated), **choice}
 
 
 def project_show(args: Any) -> dict[str, Any]:

@@ -10,6 +10,7 @@ import pwd
 import re
 import subprocess
 
+from . import layout
 from .server import OpError, endpoint_home
 
 _NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
@@ -17,7 +18,10 @@ _TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 _SLURM_ID = re.compile(r"[0-9]+(?:;[A-Za-z0-9_.-]+)?\Z")
 _TORQUE_ID = re.compile(r"[0-9]+(?:\[\])?(?:\.[A-Za-z0-9_.-]+)?\Z")
 _DIRECT_ID = re.compile(r"direct-[0-9a-f]{12}\Z")
-_NOT_FOUND = "scheduler identifier was not found"
+NOT_FOUND = "scheduler identifier was not found"
+CLAIM = "submit-token.claimed"
+# What the check of an abandoned run leaves there. No token reads like this, so ``submit_run`` refuses every client.
+EXCLUDED = b"abandoned\n"
 
 
 def _sync_dir(directory):
@@ -56,7 +60,7 @@ def _atomic_once(path, data):
         _sync_dir(path.parent)
 
 
-def _run(argv):
+def _run(argv, env=None, lock=None):
     try:
         result = subprocess.run(
             argv,
@@ -65,7 +69,9 @@ def _run(argv):
             stderr=subprocess.PIPE,
             timeout=60,
             check=False,
-            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            env={**(os.environ if env is None else env), "LC_ALL": "C", "TZ": "UTC"},
+            # The command shares the lock's open file, so the lock lasts until both it and this process have ended.
+            pass_fds=() if lock is None else (lock.fileno(),),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, "", str(exc)
@@ -175,7 +181,7 @@ def _find(driver, commands, run_id, job, accounting=True):
         return found.pop(), None
     if len(found) > 1:
         return None, "multiple scheduler jobs match the identifier"
-    return None, "; ".join(errors) or _NOT_FOUND
+    return None, "; ".join(errors) or NOT_FOUND
 
 
 def _intent(args):
@@ -485,8 +491,8 @@ def _allocation(driver, commands, job_id, requested):
     return result
 
 
-def _submit_jobs(state, prefix, intent, commands, ctx, *, classify_rejection=True, accounting=True):
-    """Submit or recover each job under its caller's run lock."""
+def _submit_jobs(state, prefix, intent, commands, ctx, lock, *, classify_rejection=True, accounting=True):
+    """Submit or recover each job under its caller's run lock, which a scheduler command keeps if this process dies."""
     driver = intent["driver"]
     jobs = {job["name"]: job for job in intent["jobs"]}
     valid = _SLURM_ID if driver == "slurm" else _TORQUE_ID if driver == "torque" else _DIRECT_ID
@@ -515,7 +521,7 @@ def _submit_jobs(state, prefix, intent, commands, ctx, *, classify_rejection=Tru
             else:
                 argv = _substitute(job["argv"], job, jobs, ids, driver)
                 _exclusive(started, b"started\n")
-                status, output, error = _run([commands.get(argv[0], argv[0])] + argv[1:])
+                status, output, error = _run([commands.get(argv[0], argv[0])] + argv[1:], lock=lock)
                 if status == 0:
                     value = job["direct_job_id"] if driver == "direct" else output.strip()
                     if not valid.fullmatch(value):
@@ -531,7 +537,7 @@ def _submit_jobs(state, prefix, intent, commands, ctx, *, classify_rejection=Tru
                 if value is None:
                     # Only a scheduler exit recorded as non-zero proves a rejection: a started marker alone may hide
                     # an accepted job whose reply was lost and which has since left the queue.
-                    if reason != _NOT_FOUND or not classify_rejection or not failure.exists():
+                    if reason != NOT_FOUND or not classify_rejection or not failure.exists():
                         return incomplete("unknown", reason)
                     message = failure.read_text(encoding="utf-8")
                     _atomic_once(rejection, message.encode())
@@ -562,7 +568,7 @@ def submit_run(args, ctx):
     state, intent = _intent(args)
     with (state / "submit.lock").open("a+") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        claim = state / "submit-token.claimed"
+        claim = state / CLAIM
         try:
             _atomic_once(claim, (args["token"] + "\n").encode())
         except FileExistsError:
@@ -570,7 +576,7 @@ def submit_run(args, ctx):
                 raise OpError("submit_token_claimed", "submission token was already claimed")
         else:
             ctx.checkpoint("ep.token_claimed")
-        return _submit_jobs(state, "submit", intent, args["commands"], ctx, accounting=accounting)
+        return _submit_jobs(state, "submit", intent, args["commands"], ctx, lock, accounting=accounting)
 
 
 OPS = {"submit_run": submit_run}
@@ -578,7 +584,9 @@ OPS = {"submit_run": submit_run}
 
 def _resolve_storage(args):
     """Resolve a site's storage exactly once in the asserted account session."""
-    if set(args) != {"root", "scratch", "resolver"}:
+    from .launcher import RUN_SCRATCH, RUN_SCRATCH_FORMS
+
+    if set(args) - {"cache"} != {"root", "scratch", "resolver"}:
         raise ValueError("invalid storage request")
     if args["resolver"] is not None:
         if (
@@ -591,29 +599,32 @@ def _resolve_storage(args):
         if status != 0:
             raise ValueError("storage resolver failed: " + error)
         values = json.loads(output)
-        if not isinstance(values, dict) or set(values) != {"root", "scratch"}:
-            raise ValueError("storage resolver must return root and scratch")
+        if not isinstance(values, dict) or not {"root", "scratch"} <= set(values) <= {"root", "scratch", "cache"}:
+            raise ValueError("storage resolver must return root and scratch, and may return cache")
+        if isinstance(values["scratch"], dict) and "node" in values["scratch"]:
+            raise ValueError("storage resolver uses the reserved scratch place name node")
     else:
-        values = {"root": args["root"], "scratch": args["scratch"]}
-    if not isinstance(values["scratch"], dict):
-        raise ValueError("invalid scratch places")
+        values = {"root": args["root"], "scratch": args["scratch"], "cache": args.get("cache", {})}
+    cache = values.get("cache", {})
+    if not isinstance(values["scratch"], dict) or not isinstance(cache, dict):
+        raise ValueError("invalid scratch or cache places")
 
     account = pwd.getpwuid(os.geteuid())
     home, user = endpoint_home(account), account.pw_name
 
     def expand(path):
-        if not isinstance(path, str) or not path or "\0" in path:
-            raise ValueError("invalid storage path")
-        if path == "~" or path.startswith("~/"):
-            path = home + path[1:]
-        path = path.replace("${HOME}", home).replace("$HOME", home).replace("${USER}", user).replace("$USER", user)
-        if not os.path.isabs(path) or "$" in path:
-            raise ValueError("storage path must resolve to an absolute path")
-        return os.path.normpath(path)
+        return layout.expand_place(path, home, user)
 
-    if any(not isinstance(name, str) or not name for name in values["scratch"]):
-        raise ValueError("invalid scratch place name")
-    return {"root": expand(values["root"]), "scratch": {name: expand(path) for name, path in values["scratch"].items()}}
+    if any(not isinstance(name, str) or not name for name in [*values["scratch"], *cache]):
+        raise ValueError("invalid scratch or cache place name")
+    # A place inside the run directory is known only when a run has one.
+    scratch = {
+        name: RUN_SCRATCH if path in RUN_SCRATCH_FORMS else expand(path) for name, path in values["scratch"].items()
+    }
+    result = {"root": expand(values["root"]), "scratch": scratch}
+    if cache:
+        result["cache"] = {name: expand(path) for name, path in cache.items()}
+    return result
 
 
 def resolve_storage(args, ctx):
@@ -622,6 +633,16 @@ def resolve_storage(args, ctx):
         return _resolve_storage(args)
     except (OSError, TypeError, ValueError) as exc:
         raise OpError("storage_resolution_failed", str(exc)) from exc
+
+
+def _share_run_folders(run, gid):
+    """Let the other account read a run's results, and keep its state and scratch private."""
+    open_to_group = ("", "output", "logs", "checkpoint")
+    for name in (*open_to_group, "state", "scratch", "scratch/tmp"):
+        path = str(run / name)
+        if os.stat(path).st_gid != gid:
+            os.chown(path, -1, gid)
+        os.chmod(path, 0o2750 if name in open_to_group else 0o700)
 
 
 def _prepare_run_locked(args, ctx):
@@ -654,7 +675,7 @@ def _prepare_run_locked(args, ctx):
         raise ValueError("run files are incomplete")
     if any(
         not isinstance(name, str)
-        or not re.fullmatch(r"(?:launcher\.py|seal\.py|manifest\.py|job\.[a-z][a-z0-9_-]{0,31}\.sh)", name)
+        or not re.fullmatch(r"(?:launcher\.py|seal\.py|manifest\.py|run\.json|job\.[a-z][a-z0-9_-]{0,31}\.sh)", name)
         or not isinstance(value, str)
         for name, value in files.items()
     ):
@@ -687,12 +708,15 @@ def _prepare_run_locked(args, ctx):
     finally:
         if initial.exists():
             shutil.rmtree(str(initial))
-    for name in ("state", "logs", "output", "checkpoint"):
+    for name in ("state", "logs", "output", "checkpoint", "scratch", "scratch/tmp"):
         (temporary / name).mkdir(mode=0o700)
+    if launch.get("shared_group"):
+        _share_run_folders(temporary, os.stat(str(root.parent)).st_gid)
     for name, value in files.items():
         _exclusive(temporary / name, value.encode("utf-8"))
-        if name.endswith(".sh"):
-            os.chmod(str(temporary / name), 0o700)
+        if name.endswith(".sh") or name == "run.json":
+            # The run record is for the payload and for people to read, never to change.
+            os.chmod(str(temporary / name), 0o444 if name == "run.json" else 0o700)
             descriptor = os.open(str(temporary / name), os.O_RDONLY)
             try:
                 os.fsync(descriptor)
@@ -733,6 +757,11 @@ def prepare_run(args, ctx):
     ):
         raise ValueError("invalid run directory or token")
     parent = Path(run_dir).parent
+    if isinstance(args["launch"], dict) and args["launch"].get("shared_group"):
+        # The run root is three levels up: ROOT/PROJECT/runs/RUNNAME.
+        gid = os.stat(str(parent.parent.parent)).st_gid
+        for folder in (parent.parent, parent):
+            layout.shared_directory(str(folder), gid)
     parent.mkdir(parents=True, exist_ok=True)
     with (parent / (".rrun-run-" + token + ".lock")).open("a+") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -873,6 +902,7 @@ def submit_seal(args, ctx):
             {"driver": args["driver"], "run_id": run_id, "jobs": [job]},
             args["commands"],
             ctx,
+            lock,
             classify_rejection=False,
         )
         if result["status"] == "unknown":
@@ -926,6 +956,12 @@ def submit_retry(args, ctx):
     with (state / "submit.lock").open("a+") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
+            # A client that registered the retry earlier may come only after the run was abandoned and checked.
+            if (state / CLAIM).read_bytes() == EXCLUDED:
+                raise OpError("resubmit_abandoned", "an abandoned run cannot be retried")
+        except FileNotFoundError:
+            pass
+        try:
             _atomic_once(state / (prefix + ".intent"), content)
         except FileExistsError:
             saved = (state / (prefix + ".intent")).read_bytes()
@@ -948,7 +984,7 @@ def submit_retry(args, ctx):
                 if path.read_bytes() != script.encode():
                     raise ValueError("retry script changed")
             os.chmod(str(path), 0o700)
-        return _submit_jobs(state, prefix, intent, commands, ctx, accounting=accounting)
+        return _submit_jobs(state, prefix, intent, commands, ctx, lock, accounting=accounting)
 
 
 OPS["submit_retry"] = submit_retry

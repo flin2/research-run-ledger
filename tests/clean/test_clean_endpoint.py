@@ -5,6 +5,7 @@
 import json
 import fcntl
 import os
+import resource
 from textwrap import dedent
 from types import SimpleNamespace
 
@@ -89,6 +90,53 @@ def test_all_targets_checked_and_tombstone_resumes(tmp_path, python38):  # noqa:
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == "verified"
+
+
+def _array_run(tmp_path, tasks):
+    """Return a cleanup request for a run whose tasks each left a folder in a shared place, and that place."""
+    root, place = tmp_path / "root", tmp_path / "place"
+    run, parent = root / "run", place / "proj"
+    (run / "state").mkdir(parents=True)
+    parent.mkdir(parents=True)
+    (root / ".rrun-root").write_text(json.dumps({"schema": 1, "store_id": "store"}))
+    targets = [cleanup._target("run_directory", str(run), str(root))]
+    for task in range(tasks):
+        attempt, path = f"42.{task}.r0", parent / f"rrun-{task:032x}"
+        path.mkdir()
+        owner = {"attempt": attempt, "scratch_path": str(path)}
+        for record in (path / ".rrun-owner.json", run / "state" / f"scratch_owner.{attempt}.json"):
+            record.write_text(json.dumps(owner))
+        proof = {"attempt": attempt, "state": "pending", "owner": owner, "evidence": {"mechanism": "attestation"}}
+        targets.append(cleanup._target("scratch_place", str(path), str(parent), proof))
+    for number, target in enumerate(targets):
+        target.update(target_id=number, state="planned")
+    return dict(root=str(root), store_id="store", run_id="test/run", targets=targets), run, place
+
+
+def test_large_array_needs_few_descriptors(tmp_path):
+    args, run, place = _array_run(tmp_path, 600)
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, limits[1]))
+    try:
+        done = cleanup.apply(args, SimpleNamespace(checkpoint=lambda name: None))
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+    assert len(done["target_ids"]) == 601 and not run.exists() and not list((place / "proj").iterdir())
+
+
+def test_place_missing_at_removal_stops_until_it_is_back(tmp_path):
+    args, run, place = _array_run(tmp_path, 1)
+    ctx = SimpleNamespace(checkpoint=lambda name: None)
+    away = place.rename(tmp_path / "unmounted")
+    with pytest.raises(ValueError, match="missing folder: " + str(place / "proj")):
+        cleanup.apply(args, ctx)
+    assert run.is_dir()
+    away.rename(place)
+    assert cleanup.apply(args, ctx) == {"target_ids": [0, 1]}
+    assert not run.exists() and not list((place / "proj").iterdir())
+    # The reply was lost and the place is gone again: with the run folder removed, all scratch was removed before it.
+    place.rename(away)
+    assert cleanup.apply(args, ctx) == {"target_ids": [0, 1]}
 
 
 def test_run_cleanup_closes_locked_file_before_nfs_removal(tmp_path, monkeypatch):

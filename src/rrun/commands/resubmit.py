@@ -3,7 +3,6 @@
 """Resubmit failed tasks without submitting a retry twice."""
 
 import argparse
-import fnmatch
 import hashlib
 import importlib
 import os
@@ -14,9 +13,10 @@ from rrun.commands import admin, submit
 from rrun.commands.reads import action_run
 from rrun.common.checkpoints import checkpoint
 from rrun.common.output import render_result, stamp_observed
-from rrun.common.session import endpoint_modules, open_site_session
+from rrun.common.session import endpoint_modules, host_matches, open_site_session
 from rrun.common.sites import ABSENT
 from rrun.drivers.base import load_driver
+from rrun.endpoint.submit import NOT_FOUND
 from rrun.launcher.headers import header, seal_header
 from rrun.model.spec import resources
 from rrun.sites.config import load_ledger_config
@@ -28,24 +28,27 @@ def add_commands(commands, options):
         "resubmit", help="Retry failed run tasks", epilog="rrun resubmit ./hello --failed --cpus 2"
     )
     options(parser)
-    parser.add_argument("run")
-    parser.add_argument("--failed", action="store_true", required=True)
-    parser.add_argument("--cpus", type=int)
-    parser.add_argument("--memory")
-    parser.add_argument("--walltime")
-    parser.add_argument("--resource", action="append")
-    parser.add_argument("--takeover", metavar="REASON")
+    parser.add_argument("run", help="the run whose failed tasks to retry")
+    parser.add_argument("--failed", action="store_true", required=True, help="retry the failed tasks; required")
+    parser.add_argument("--cpus", metavar="N", type=int, help="CPUs of each task of the retries")
+    parser.add_argument("--memory", metavar="SIZE", help="memory of the retries, such as 8G")
+    parser.add_argument("--walltime", metavar="TIME", help="time limit of the retries, such as 02:00:00")
+    parser.add_argument(
+        "--resource", metavar="KEY=VALUE", action="append", help="a retry resource, such as gpus=1; repeatable"
+    )
+    parser.add_argument("--takeover", metavar="REASON", help="act on another session's run and own it")
     parser.set_defaults(handler=execute, renderer=render_result)
 
 
 def _overrides(args):
     source = argparse.Namespace(**vars(args))
-    for name in ("site", "kind", "label", "entrypoint", "expect", "scratch", "resume_from", "with_paths"):
+    unused = ("site", "kind", "label", "entrypoint", "expect", "scratch", "cache", "min_free", "resume_from", "account")
+    for name in (*unused, "with_paths", "replaces", "pins"):
         setattr(source, name, None)
     return resources(submit._overrides(source)["resources"], "resources")
 
 
-def _render(run, batch, driver, python):
+def _render(run, batch, driver, python, *, resources_known=True):
     """Render scheduler jobs with planned launcher names and retry scheduler names."""
     renderer = getattr(importlib.import_module(driver.__class__.__module__), "render_submit")
     directory = run["run_directory"]
@@ -71,12 +74,18 @@ def _render(run, batch, driver, python):
         path = os.path.join(directory, "state", f"resubmit.{batch['number']}.{name}.sh")
         rendered = renderer(plan, run_id=run_id, run_dir=directory, script=path)
         make = header if job["retry_of"] is not None else seal_header
+        options = {}
+        if job["retry_of"] is not None and resources_known:
+            # The launch file has the first submission's values.
+            own = [f"rrun_{key}={requested[key]}" for key in ("cpus", "walltime") if key in requested]
+            options["options"] = [part for value in own for part in ("-X", value)]
         scripts[name] = make(
             driver.name,
             python=python,
             run_dir=directory,
             job_name=job["retry_of"] or name,
             directives=rendered["directives"],
+            **options,
         )
         direct_id = (
             "direct-" + hashlib.sha256((run_id + ":" + name).encode()).hexdigest()[:12]
@@ -111,7 +120,7 @@ def execute(args):
         raise LedgerError("resubmit_launch", "run is not submitted")
     if run["site_data_state"] in ("cleaning", "cleaned"):
         raise LedgerError("resubmit_cleaned", "site data is being cleaned or has been cleaned")
-    site = load_site_file(run["site_key"], config=config)
+    site = load_site_file(run["site_key"], config=config, account=run["account"])
     driver = load_driver(site.tables["scheduler"]["driver"])(site.key, capabilities=site.tables["capabilities"])
     payload = [j for j in resolved["jobs"] if j["role"] == "payload"]
     inline = len(payload) == 1 and payload[0]["array_spec"] is None
@@ -132,37 +141,44 @@ def execute(args):
     if not inline and driver.name != "direct":
         probe.append({"name": "rs-probe", "retry_of": None, "array": None, "resources": seal_resources})
     _render(run, {"number": 1, "jobs": probe}, driver, "/usr/bin/python3")
-    batch = admin._result(
-        client.write(
-            "resubmit.register",
-            {
-                "run_id": run["run_id"],
-                "overrides": overrides,
-                "seal_resources": seal_resources,
-                "make_seal": not inline and driver.name != "direct",
-                "takeover": args.takeover,
-            },
-        )
-    )
     with open_site_session(
         site,
         config,
         package=endpoint.__name__,
         modules=endpoint_modules(endpoint),
         ops=sorted(set(driver.endpoint_modules) | {"submit"}),
-        error_classes={"submit_intent_conflict": "refused", "interpreter_unavailable": "refused"},
+        error_classes={
+            "submit_intent_conflict": "refused",
+            "interpreter_unavailable": "refused",
+            "resubmit_abandoned": "refused",
+        },
     ) as session:
-        if session.hello["user"] != run["account"] or not any(
-            fnmatch.fnmatchcase(session.hello["host"], p) for p in resolved["submission"]["hostnames"]
+        if session.hello["user"] != run["account"] or not host_matches(
+            session.hello["host"], resolved["submission"]["hostnames"]
         ):
             raise LedgerError("submit_identity_changed", "site account or hostname differs from the frozen run")
+        submit.check_direct_host(driver, run, session)
         launch = session.request("read_launch", {"run_id": run["run_id"], "run_dir": run["run_directory"]})
         if not launch["exists"] or launch["launch"]["driver"] != driver.name:
             raise LedgerError("submit_driver_changed", "current driver differs from the frozen launch")
         if launch["launch"]["inline_seal"] != inline:
             raise LedgerError("submit_intent_conflict", "stored job shape differs from the frozen launch")
         python = session.request("resolve_program", {"python": site.ssh["python"]})["python"]
-        intent, scripts = _render(run, batch, driver, python)
+        # Registering reopens the run, so everything that can refuse the retry comes before it.
+        batch = admin._result(
+            client.write(
+                "resubmit.register",
+                {
+                    "run_id": run["run_id"],
+                    "overrides": overrides,
+                    "seal_resources": seal_resources,
+                    "make_seal": not inline and driver.name != "direct",
+                    "takeover": args.takeover,
+                },
+            )
+        )
+        # A run of 0.2.0 has a launcher that would ignore the values, and maybe a batch frozen without them.
+        intent, scripts = _render(run, batch, driver, python, resources_known=launch["launch"]["schema"] != 1)
         retry = {
             "run_dir": run["run_directory"],
             "number": batch["number"],
@@ -173,20 +189,22 @@ def execute(args):
         if driver.name == "slurm" and not driver.accounting_enabled:
             retry["accounting"] = False
         reply = session.request("submit_retry", retry)
-        if reply["status"] == "unknown":
-            raise LedgerError(
-                "resubmit_unknown",
-                "scheduler acceptance cannot be established",
-                result=stamp_observed({"run_id": run["run_id"], "job": reply["job"], "reason": reply["reason"]}),
-            )
-        rejected = reply["status"] == "rejected"
-        if not rejected:
+        unknown, rejected = reply["status"] == "unknown", reply["status"] == "rejected"
+        if reply["status"] == "submitted":
             checkpoint("resubmit.submitted")
         receipts = submit._receipts(run["run_id"], driver, intent, reply)
         record = {"run_id": run["run_id"], "number": batch["number"], "jobs": receipts}
-        if rejected:
-            record["rejection"] = {"job": reply["job"], "reason": reply["reason"]}
-        recorded = admin._result(client.write("resubmit.record", record))
+        if unknown or rejected:
+            record["rejection" if rejected else "unknown"] = {"job": reply["job"], "reason": reply["reason"]}
+        # Without an answer from the scheduler the retry stays pending; one that it does not know may be abandoned.
+        if not unknown or reply["reason"] == NOT_FOUND:
+            recorded = admin._result(client.write("resubmit.record", record))
+        if unknown:
+            raise LedgerError(
+                "resubmit_unknown",
+                "scheduler acceptance cannot be established",
+                result=stamp_observed({"run_id": run["run_id"], **record["unknown"]}),
+            )
         if rejected:
             raise LedgerError(
                 "resubmit_rejected",

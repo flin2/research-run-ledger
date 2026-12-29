@@ -66,20 +66,20 @@ def current_actor(
     flag: str | None = None,
     env: Mapping[str, str] | None = None,
     stdin: Any = None,
+    detected: Mapping[str, str] | None = None,
 ) -> dict[str, str | None]:
-    """Return the caller identity for the current process."""
-    environment = os.environ if env is None else env
-    if flag is not None:
-        value = flag
-        source = "--actor"
-    else:
-        value = environment.get(ACTOR_ENV)
-        source = ACTOR_ENV
+    """Return the caller identity for the current process.
 
-    parsed = {} if value is None else _parse_actor_value(value, source)
+    Items combine one by one: the flag over the variable over those the caller detected. A detected caller is an agent.
+    """
+    environment = os.environ if env is None else env
+    parsed = dict(detected or {})
+    for value, source in ((environment.get(ACTOR_ENV), ACTOR_ENV), (flag, "--actor")):
+        if value is not None:
+            parsed.update(_parse_actor_value(value, source))
     if parsed.get("kind") == "system":
         kind = "system"
-    elif parsed.get("model") is not None:
+    elif parsed.get("model") is not None or detected:
         kind = "agent"
     elif parsed:
         kind = "script"

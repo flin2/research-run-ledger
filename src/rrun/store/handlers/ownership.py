@@ -8,6 +8,18 @@ from rrun.codes import LedgerError
 from rrun.store.handlers.takeover import takeover
 
 
+def _in_words(owner: Any, caller: Any) -> str:
+    """Name an owner, with the workstation only when nothing else tells it from the caller."""
+    items = [owner["kind"]]
+    items += ["{} {}".format(key, owner[key]) for key in ("tool", "session") if owner[key] is not None]
+    words = "{} ({})".format(owner["user"] or "an unnamed user", ", ".join(items))
+    if all(owner[key] == caller[key] for key in ("kind", "user", "tool", "session")):
+        words += " on another workstation"
+        if owner["host"] is not None:
+            words += " ({})".format(owner["host"][:8])
+    return words
+
+
 def require_owner(ctx: Any, run_id: str, reason: str | None = None) -> dict[str, object]:
     """Check ownership and optionally take over inside the caller's transaction."""
     if not isinstance(run_id, str) or not run_id:
@@ -25,11 +37,13 @@ def require_owner(ctx: Any, run_id: str, reason: str | None = None) -> dict[str,
     if owner == ctx.actor_id:
         return {"run_id": run_id, "actor_id": ctx.actor_id, "previous_actor_id": owner, "changed": False}
     if reason is None:
-        actor = ctx.connection.execute("SELECT * FROM actors WHERE actor_id = ?", (owner,)).fetchone()
+        select = "SELECT * FROM actors WHERE actor_id = ?"
+        actor = ctx.connection.execute(select, (owner,)).fetchone()
+        caller = ctx.connection.execute(select, (ctx.actor_id,)).fetchone()
         identity = {key: actor[key] for key in ("kind", "user", "host", "tool", "session") if actor[key] is not None}
         raise LedgerError(
             "takeover_required",
-            "run is owned by {}; pass --takeover REASON".format(identity),
+            "run is owned by {}; pass --takeover REASON".format(_in_words(actor, caller)),
             owner=identity,
             owner_actor_id=owner,
         )

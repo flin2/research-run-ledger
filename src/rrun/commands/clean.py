@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read-only cleanup plans and resumable removal of reserved site targets."""
 
-from contextlib import closing, contextmanager, nullcontext
-from fnmatch import fnmatchcase
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import sqlite3
 
 import rrun.endpoint as endpoint
@@ -14,9 +13,10 @@ from rrun.commands.admin import _result
 from rrun.commands.reads import action_run
 from rrun.common.checkpoints import checkpoint
 from rrun.common.output import ToolError
-from rrun.common.session import endpoint_modules, open_site_session
-from rrun.common.sites import ABSENT
+from rrun.common.session import endpoint_modules, host_matches, open_site_session
+from rrun.common.sites import claim_arguments
 from rrun.sites.project import expand_run_handle
+from rrun.sites.tables import load_site_file
 from rrun.store import open_ledger_database
 from rrun.store.handover import check_conflict
 from rrun.store.schema import format_time, parse_time
@@ -36,15 +36,56 @@ def _targets(rows):
     ]
 
 
-def _site_targets(session, site, driver, resolved, context, attested, discard_unsealed):
+@contextmanager
+def _account_sessions(config, site, session, ops):
+    """Yield a function that gives the view and session of one of the site's accounts, opening each once.
+
+    `session` is the one open already, for the account of `site`.
+    """
+    opened = {site.site["user"]: (site, session)}
+    with ExitStack() as stack:
+
+        def of(account):
+            if account not in opened:
+                view = load_site_file(site.key, config=config, account=account)
+                found = stack.enter_context(_open(view, config, ops))
+                if found.hello["user"] != account:
+                    raise LedgerError("action_site_mismatch", "its alias logs in as " + found.hello["user"])
+                opened[account] = view, found
+            return opened[account]
+
+        yield of
+
+
+def _open(site, config, ops):
+    return open_site_session(
+        site,
+        config,
+        package=endpoint.__name__,
+        modules=endpoint_modules(endpoint),
+        ops=ops,
+        error_classes={"clean_target_unsafe": "refused", "clean_discard_unsealed_unavailable": "refused"},
+    )
+
+
+def _snapshot_owner(site, session, run, store_id, path):
+    """Name the account that placed a snapshot, when that is not this session's; None otherwise."""
+    owner = session.request(
+        "clean_owner",
+        {
+            "root": run["run_root"],
+            "store_id": store_id,
+            "run_id": run["run_id"],
+            "path": path,
+            **claim_arguments(site),
+        },
+        timeout=120,
+    )["owner"]
+    return None if owner == session.hello["user"] else owner
+
+
+def _site_targets(site, session, driver, resolved, context, attested, discard_unsealed, quiet_abandoned):
     run = resolved["run"]
-    node = site.tables["capabilities"]["node_scratch"]
-    if node is ABSENT:
-        node = None
-    else:
-        node = session.request(
-            "resolve_storage", {"root": "/", "scratch": {"node": node}, "resolver": None}, timeout=inspect.TIMEOUT
-        )["scratch"]["node"]
     places = {place["name"]: place["absolute_path"] for place in resolved["storage_places"]}
     return session.request(
         "clean_inspect",
@@ -58,7 +99,7 @@ def _site_targets(session, site, driver, resolved, context, attested, discard_un
             "job_names": [job["job_name"] for job in resolved["jobs"]],
             "snapshot": context["snapshot"],
             "stage_tokens": context["stage_tokens"],
-            "node_scratch": node,
+            **claim_arguments(site),
             "shared_scratch": places.get(run["scratch_place"]),
             "attested": attested,
             **({"discard_unsealed": True} if discard_unsealed else {}),
@@ -66,11 +107,14 @@ def _site_targets(session, site, driver, resolved, context, attested, discard_un
                 "commands": driver.commands,
                 "user": run["account"],
                 "since": run["registered_at"][:19],
+                "host": run["host_seen"],
                 "job_ids": [
                     {"id": job["scheduler_job_id"], "array_spec": job["array_spec"]}
                     for job in resolved["jobs"]
                     if job["role"] != "seal" and job["scheduler_job_id"]
                 ],
+                # An abandoned run of which no job can run: its own records answer for what the ledger never learned.
+                **({"abandoned": True} if quiet_abandoned else {}),
             },
         },
         timeout=120,
@@ -94,31 +138,104 @@ def _guard_removal(client):
         yield
 
 
-def _resume(client, session, row, run, context, *, plan):
+def _resume(client, site, session, sessions, row, run, context, *, plan):
     saved = context["reservation"]
     if saved is None:
         raise LedgerError("clean_plan_changed", "cleaning run has no recorded reservation")
     states = {target["target_id"]: target["state"] for target in context["targets"]}
     if states.keys() != {target["target_id"] for target in saved["targets"]}:
         raise LedgerError("clean_plan_changed", "recorded targets differ from the reservation")
-    with nullcontext() if plan else _guard_removal(client):
-        removed = session.request(
+    targets = [{**target, "state": states[target["target_id"]]} for target in saved["targets"]]
+
+    def remove(view, opened, chosen):
+        return opened.request(
             "clean_preflight" if plan else "clean_apply",
             {
                 "run_id": run["run_id"],
                 "root": run["run_root"],
                 "store_id": context["store_id"],
-                "targets": [{**target, "state": states[target["target_id"]]} for target in saved["targets"]],
+                **claim_arguments(view),
+                "targets": chosen,
             },
             timeout=120,
-        )
+        )["target_ids"]
+
+    with nullcontext() if plan else _guard_removal(client):
+        removed = []
+        snapshot = saved.get("snapshot")
+        owner = None if snapshot is None else _snapshot_owner(site, session, run, context["store_id"], snapshot)
+        if owner is not None:
+            # Its files are read-only and that account's own. Nothing of this removal needs the run's state folder.
+            placed = [target for target in targets if (target["kind"], target["path"]) == ("snapshot", snapshot)]
+            targets = [target for target in targets if target not in placed]
+            removed += remove(*sessions(owner), placed)
+        removed += remove(site, session, targets)
     row["observed_at"] = format_time()
     if plan:
         return
-    marked = _result(client.register("clean.verify", {"run_id": run["run_id"], "target_ids": removed["target_ids"]}))
+    marked = _result(client.register("clean.verify", {"run_id": run["run_id"], "target_ids": sorted(removed)}))
     row["targets"] = _targets(marked["targets"])
     checkpoint("clean.removed")
     row["cleaned"] = _result(client.register("clean.finish", {"run_id": run["run_id"]}))["cleaned"]
+
+
+def _recorded_identity(session, run, patterns):
+    """Whether the session has the account and a host that the run recorded at submission."""
+    host = session.hello["host"]
+    return session.hello["user"] == run["account"] and (
+        host_matches(host, patterns) if patterns else host == run["host_seen"]
+    )
+
+
+def _check_abandoned(site, session, driver, reader, store_id, *, plan, seal_jobs=False):
+    """Report as ``reason`` why a job of an abandoned run may still start or run, None once none can.
+
+    The session is one to the run's site, under the account that submitted it. ``seal_jobs`` counts those too, which
+    matters for the run's own folder and not for a checkpoint that it reads.
+    """
+    if not _recorded_identity(session, reader, reader["hostnames"]):
+        return {"reason": "this session does not have its recorded account and host"}
+    # A direct job's unit is known only to the host that started it.
+    if driver.name == "direct" and session.hello["host"] != reader["host_seen"]:
+        return {"reason": "its jobs run on host " + reader["host_seen"]}
+    return session.request(
+        "reader_inspect",
+        {
+            "root": reader["run_root"],
+            "store_id": store_id,
+            "run_id": reader["run_id"],
+            "run_directory": reader["run_directory"],
+            **claim_arguments(site),
+            "driver": driver.name,
+            "commands": driver.commands,
+            "user": reader["account"],
+            "jobs": reader["jobs"],
+            "plan": plan,
+            "seal_jobs": seal_jobs,
+        },
+        timeout=120,
+    )
+
+
+def _keep_snapshot(site, session, sessions, row, run, context, targets):
+    """Leave a snapshot that another account placed and that cannot be reached; say which folder stays and why.
+
+    This is decided before anything is reserved, and the snapshot stays recorded as present.
+    """
+    path = context["snapshot"]
+    placed = next((t for t in targets if (t["kind"], t["path"]) == ("snapshot", path)), None)
+    if placed is None or placed["identity"] is None:
+        return False
+    owner = _snapshot_owner(site, session, run, context["store_id"], path)
+    if owner is None:
+        return False
+    try:
+        sessions(owner)
+    except (LedgerError, ToolError) as exc:
+        targets.remove(placed)
+        row["kept"] = {"path": path, "reason": "account {} placed it: {}".format(owner, exc.message)}
+        return True
+    return False
 
 
 def _eligible(client, row, evidence):
@@ -179,29 +296,40 @@ def _run(client, config, args, handle, row, *, scheduled=False):
             row["blockers"].append(_blocker(LedgerError("clean_target_unsafe", "run has no frozen site paths")))
         return
     try:
-        site, driver = inspect._site(config, run["site_key"])
+        site, driver = inspect._site(config, run["site_key"], run["account"])
         required = site.tables["capabilities"]["attest_writers_stopped"]
         evidence["attest_required"] = required
-        with open_site_session(
-            site,
-            config,
-            package=endpoint.__name__,
-            modules=endpoint_modules(endpoint),
-            ops=list(dict.fromkeys((*driver.endpoint_modules, "cleanup"))),
-            error_classes={"clean_target_unsafe": "refused", "clean_discard_unsealed_unavailable": "refused"},
-        ) as session:
+        ops = list(dict.fromkeys((*driver.endpoint_modules, "cleanup", "readers")))
+        with _open(site, config, ops) as session, _account_sessions(config, site, session, ops) as sessions:
             row["observed_at"] = format_time()
-            patterns = resolved["submission"]["hostnames"]
-            host_matches = any(fnmatchcase(session.hello["host"], pattern) for pattern in patterns)
-            if session.hello["user"] != run["account"] or not (
-                host_matches if patterns else session.hello["host"] == run["host_seen"]
-            ):
+            if not _recorded_identity(session, run, resolved["submission"]["hostnames"]):
                 raise LedgerError("action_site_mismatch", "site account or host differs from the recorded run identity")
             if state == "cleaning":
                 if args.attest_stopped and not required:
                     raise LedgerError("clean_attestation_unavailable", "site forbids attestation")
-                _resume(client, session, row, run, context, plan=args.plan)
+                _resume(client, site, session, sessions, row, run, context, plan=args.plan)
                 return
+            # Abandoned readers of the checkpoint and an abandoned run itself, before anything is reserved.
+            quiet = False
+            if readers := [*context.get("readers", []), *([context["own"]] if context.get("own") else [])]:
+                held = {}
+                for reader in readers:
+                    try:
+                        # A run of another account is checked in that account's session, which alone reads its state.
+                        of_reader = site, session
+                        if site.accounts and reader["account"]:
+                            of_reader = sessions(reader["account"])
+                        own = reader["run_id"] == run_id
+                        reason = _check_abandoned(
+                            *of_reader, driver, reader, context["store_id"], plan=args.plan, seal_jobs=own
+                        )["reason"]
+                    except (LedgerError, ToolError) as exc:
+                        reason = "its account cannot be reached: " + exc.message
+                    if reason is not None:
+                        held[reader["run_id"]] = reason
+                released = [reader["run_id"] for reader in readers if reader["run_id"] not in held]
+                evidence["readers"] = {"released": released, "held": held}
+                quiet = run_id in released
             if not required:
                 observation = inspect._poll(driver, site, session, resolved)
                 snapshot = observe._snapshot(observation, [])
@@ -209,9 +337,9 @@ def _run(client, config, args, handle, row, *, scheduled=False):
                 snapshot["job_ids"] = sorted([j["job_name"], j["scheduler_job_id"]] for j in resolved["jobs"])
                 evidence["observation"] = snapshot
                 row["observed_at"] = snapshot["observed_at"]
-            found = _site_targets(
-                session, site, driver, resolved, context, required and bool(args.attest_stopped), args.discard_unsealed
-            )
+            attested = required and bool(args.attest_stopped)
+            found = _site_targets(site, session, driver, resolved, context, attested, args.discard_unsealed, quiet)
+            keep = _keep_snapshot(site, session, sessions, row, run, context, found["targets"])
             row["targets"] = [
                 {"kind": t["kind"], "path": t["path"], "size": t["size"], "state": "planned"} for t in found["targets"]
             ]
@@ -224,7 +352,8 @@ def _run(client, config, args, handle, row, *, scheduled=False):
                 if row["blockers"]:
                     return
             try:
-                begun = _result(client.register("clean.begin", {**evidence, "targets": found["targets"]}))
+                reservation = {**evidence, "targets": found["targets"], **({"keep_snapshot": True} if keep else {})}
+                begun = _result(client.register("clean.begin", reservation))
             except LedgerError as exc:
                 if exc.code != "clean_refused":
                     raise
@@ -233,7 +362,7 @@ def _run(client, config, args, handle, row, *, scheduled=False):
             row["targets"] = _targets(begun["targets"])
             state = "cleaning"
             checkpoint("clean.cleaning")
-            _resume(client, session, row, run, {**context, **begun}, plan=False)
+            _resume(client, site, session, sessions, row, run, {**context, **begun}, plan=False)
     except (LedgerError, ToolError) as exc:
         row["blockers"].append(_blocker(exc))
         if state != "cleaning":
@@ -252,6 +381,8 @@ def _render(result):
         for target in row["targets"]:
             size = f"{target['size']} B" if target["size"] is not None else "size unavailable"
             lines.append(f"  {target['kind']}  {target['path']}  {size}  {target['state']}")
+        if "kept" in row:
+            lines.append(f"  snapshot  {row['kept']['path']}  stays ({row['kept']['reason']})")
         for issue in row["blockers"]:
             lines.append(f"  {issue['code']}  {issue['message']}")
             if issue["fix"]:
@@ -291,11 +422,9 @@ def clean(args):
 def add_commands(commands, options):
     parser = commands.add_parser("clean", help="Plan or clean a run's site data", epilog="rrun clean ./hello --plan")
     options(parser)
-    parser.add_argument("runs", metavar="RUN", nargs="+")
-    parser.add_argument("--plan", action="store_true")
-    parser.add_argument("--attest-stopped", metavar="TEXT")
-    parser.add_argument(
-        "--discard-unsealed", metavar="REASON", help="Discard outputs of an abandoned, never-sealed run"
-    )
-    parser.add_argument("--takeover", metavar="REASON")
+    parser.add_argument("runs", metavar="RUN", nargs="+", help="runs to clean")
+    parser.add_argument("--plan", action="store_true", help="show targets and blockers; remove nothing")
+    parser.add_argument("--attest-stopped", metavar="TEXT", help="your statement that the jobs have stopped")
+    parser.add_argument("--discard-unsealed", metavar="REASON", help="discard outputs of an abandoned, unsealed run")
+    parser.add_argument("--takeover", metavar="REASON", help="act on another session's run and own it")
     parser.set_defaults(handler=clean, renderer=_render)

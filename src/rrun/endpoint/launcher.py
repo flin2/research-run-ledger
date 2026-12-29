@@ -2,22 +2,24 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Standalone Python 3.8 job launcher and frozen launch-file validation."""
 
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import selectors
-import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
-_KEYS = {
+_COMMON_KEYS = {
     "schema",
     "run_id",
     "driver",
@@ -26,43 +28,146 @@ _KEYS = {
     "dir_output",
     "dir_checkpoint",
     "dir_resume_checkpoint",
-    "scratch_place",
-    "node_scratch",
     "process_tracking",
     "term_wait_seconds",
     "inline_seal",
     "expect",
     "jobs",
 }
-_PATHS = {
-    "dir_run",
-    "dir_snapshot",
-    "dir_output",
-    "dir_checkpoint",
-    "dir_resume_checkpoint",
-    "scratch_place",
-    "node_scratch",
+# A run keeps the launch file it was prepared with, so later versions read both schemas; new runs get schema 2.
+_KEYS = {
+    1: _COMMON_KEYS | {"scratch_place", "node_scratch"},
+    2: _COMMON_KEYS | {"env", "scratch", "dir_cache", "shared_group"},
 }
-_NULL_PATHS = {"dir_resume_checkpoint", "scratch_place", "node_scratch"}
+_PATHS = ("dir_run", "dir_snapshot", "dir_output", "dir_checkpoint", "dir_resume_checkpoint")
+_NULL_PATHS = {"dir_resume_checkpoint", "scratch_place", "node_scratch", "dir_cache"}
+_SCRATCH_KEYS = {"kind", "place", "parent", "min_free_bytes", "quota_free_command", "owner"}
+_OWNER_TEXT = {"machine", "account", "owner", "project", "purpose"}
 _JOB_KEYS = {"entrypoint", "args", "cpus", "array"}
+_ENV_REFERENCE = re.compile(r"\$(?:(HOME|USER)(?![A-Za-z0-9_])|\{(HOME|USER)\})")
+# What a payload takes from its job: the scheduler's own variables and the devices that it assigned.
+_JOB_PREFIXES = ("SLURM_", "SLURMD_", "PBS_")
+_JOB_DEVICES = {
+    "CUDA_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "ZE_AFFINITY_MASK",
+}
+
+
+def check_env(name, value):
+    """Refuse an entry that `[env]` does not allow; the site file, the spec and the launch file share this rule."""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        raise ValueError("is not a variable name")
+    if name == "TMPDIR" or name.startswith(("DIR_", "RUN_", "RRUN_")):
+        raise ValueError("is set by rrun and cannot be set here")
+    if not isinstance(value, str) or "\x00" in value:
+        raise ValueError("must be a string without NUL")
+    if "$" in _ENV_REFERENCE.sub("", value):
+        raise ValueError("may use $ only as $HOME, ${HOME}, $USER or ${USER}")
+
+
+# The one value of a site's scratch place that may use $DIR_RUN: it puts each attempt's folder inside the run directory.
+RUN_SCRATCH = "$DIR_RUN/scratch/tmp"
+RUN_SCRATCH_FORMS = (RUN_SCRATCH, "${DIR_RUN}/scratch/tmp")
+
+
+def run_scratch(run_directory):
+    """Return the folder of a run directory that holds each attempt's scratch folder or a link to it."""
+    return os.path.join(run_directory, "scratch", "tmp")
+
+
+def is_attempt_scratch(path, parent, attempt, run_directory):
+    """Tell whether the launcher would have made `path` for this attempt under `parent`; nothing else is removed."""
+    if not isinstance(path, str) or os.path.dirname(path) != parent:
+        return False
+    if parent == run_scratch(run_directory):
+        return os.path.basename(path) == attempt
+    return os.path.basename(path).startswith("rrun-")
+
+
+def scratch_location(data):
+    """Return the kind of scratch and the folder directly above each attempt's folder, for either launch schema."""
+    if data.get("schema") == 2:
+        return data["scratch"]["kind"], data["scratch"]["parent"]
+    if data.get("scratch_place"):
+        return "place", data["scratch_place"]
+    return "node", data.get("node_scratch")
+
+
+def _check_path(value, key):
+    if value is None and key in _NULL_PATHS:
+        return
+    if not isinstance(value, str) or "\x00" in value or not os.path.isabs(value):
+        raise ValueError("invalid path: " + key)
+
+
+def _validate_scratch(scratch):
+    if (
+        not isinstance(scratch, dict)
+        or set(scratch) != _SCRATCH_KEYS
+        or scratch["kind"] not in ("run", "place", "node")
+    ):
+        raise ValueError("invalid scratch")
+    for key in ("place", "parent"):
+        _check_path(scratch[key], "scratch." + key)
+        if ".." in scratch[key].split("/"):
+            raise ValueError("invalid path: scratch." + key)
+    place = os.path.normpath(scratch["place"])
+    if os.path.commonpath((place, scratch["parent"])) != place:
+        raise ValueError("scratch parent is outside its place")
+    floor = scratch["min_free_bytes"]
+    if floor is not None and (type(floor) is not int or floor < 1):
+        raise ValueError("invalid scratch floor")
+    command = scratch["quota_free_command"]
+    if command is not None and (
+        not isinstance(command, list)
+        or not command
+        or any(not isinstance(a, str) or "\x00" in a for a in command)
+        or not command[0]
+    ):
+        raise ValueError("invalid quota command")
+    owner = scratch["owner"]
+    if owner is not None and (
+        not isinstance(owner, dict)
+        or set(owner) != _OWNER_TEXT | {"review_after_seconds"}
+        or any(not isinstance(owner[key], str) or not owner[key] for key in _OWNER_TEXT)
+        or type(owner["review_after_seconds"]) is not int
+        or owner["review_after_seconds"] < 1
+    ):
+        raise ValueError("invalid scratch owner")
 
 
 def validate(data):
-    """Refuse unknown or malformed fields in a schema 1 launch record."""
-    if not isinstance(data, dict) or set(data) != _KEYS or type(data["schema"]) is not int or data["schema"] != 1:
+    """Refuse unknown or malformed fields in a launch record of schema 1 or 2."""
+    if (
+        not isinstance(data, dict)
+        or type(data.get("schema")) is not int
+        or data["schema"] not in _KEYS
+        or set(data) != _KEYS[data["schema"]]
+    ):
         raise ValueError("invalid launch keys or schema")
     if not isinstance(data["run_id"], str) or not data["run_id"] or "\x00" in data["run_id"]:
         raise ValueError("invalid run ID")
     if data["driver"] not in ("slurm", "torque", "direct") or data["process_tracking"] not in ("cgroup", "none"):
         raise ValueError("invalid driver or process tracking")
     for key in _PATHS:
-        value = data[key]
-        if value is None and key in _NULL_PATHS:
-            continue
-        if not isinstance(value, str) or "\x00" in value or not os.path.isabs(value):
-            raise ValueError("invalid path: " + key)
-    if data["scratch_place"] is None and data["node_scratch"] is None:
-        raise ValueError("no scratch place")
+        _check_path(data[key], key)
+    if data["schema"] == 1:
+        for key in ("scratch_place", "node_scratch"):
+            _check_path(data[key], key)
+        if data["scratch_place"] is None and data["node_scratch"] is None:
+            raise ValueError("no scratch place")
+    else:
+        _validate_scratch(data["scratch"])
+        _check_path(data["dir_cache"], "dir_cache")
+        if type(data["shared_group"]) is not bool:
+            raise ValueError("invalid shared group")
+        if not isinstance(data["env"], dict):
+            raise ValueError("invalid env")
+        for name, value in data["env"].items():
+            check_env(name, value)
     wait = data["term_wait_seconds"]
     if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not math.isfinite(wait) or wait < 0:
         raise ValueError("invalid TERM wait")
@@ -200,6 +305,132 @@ def _replace_json(path, value):
             os.unlink(name)
 
 
+def _sync_directory(path):
+    fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def make_node_place(path):
+    """Create a node's scratch place and the folders missing above it, each private; refuse another user's place."""
+
+    def create(folder):
+        if not os.path.lexists(folder):
+            create(os.path.dirname(folder))
+            try:
+                os.mkdir(folder, 0o700)
+            except FileExistsError:
+                pass
+
+    if not os.path.isabs(path):
+        raise ValueError("invalid scratch path: " + path)
+    create(path)
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode) and info.st_uid == 0:
+        info = os.stat(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid()):
+        raise ValueError("node scratch place is not a folder of this user or root: " + path)
+
+
+def _make_parents(kind, place, parent):
+    """Make the folders above an attempt's folder; a shared place must exist already."""
+    if kind == "node":
+        make_node_place(place)
+    if parent != place:
+        try:
+            os.mkdir(parent, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(parent)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError("scratch project folder is not this user's own folder: " + parent)
+
+
+def _check_floor(parent, needed, command):
+    """Refuse to start when the file system, or the quota that the site's command reports, has too little free."""
+    folder = parent
+    while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
+        folder = os.path.dirname(folder)
+    usage = os.statvfs(folder)
+    free = usage.f_bavail * usage.f_frsize
+    if command:
+        try:
+            result = subprocess.run(
+                command + [folder],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("quota command did not finish in 60 seconds: " + command[0])
+        answer = result.stdout.decode("utf-8", "replace").strip()
+        if result.returncode or not re.fullmatch(r"[0-9]+|unlimited", answer):
+            detail = (result.stderr or result.stdout).decode("utf-8", "replace").strip()[-200:]
+            raise ValueError("quota command failed with status {}: {}".format(result.returncode, detail))
+        if answer != "unlimited":
+            free = min(free, int(answer))
+    if free < needed:
+        raise ValueError("no_space: {}: {} bytes free, {} needed".format(folder, free, needed))
+
+
+# How long after a job's time limit whoever looks after the storage should review scratch that is still there.
+REVIEW_MARGIN = 7 * 86400
+
+
+def _owner_toml(data, job_name, stem, path, walltime):
+    """Return the scratch owner record that the site's own tools read."""
+    owner = data["scratch"]["owner"]
+    review_after = owner["review_after_seconds"] if walltime is None else int(walltime) + REVIEW_MARGIN
+    today = datetime.now(timezone.utc)
+
+    def text(value):
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+    values = (
+        ("project", text(owner["project"])),
+        ("unit", text("production")),
+        ("unit_id", text("{}:{}.{}".format(data["run_id"], job_name, stem))),
+        ("owner", text(owner["owner"])),
+        ("machine", text(owner["machine"])),
+        ("account", text(owner["account"])),
+        ("dir", text(path)),
+        ("targets", "[]"),
+        ("created", today.date().isoformat()),
+        ("purpose", text(owner["purpose"])),
+        ("review_on", (today + timedelta(seconds=review_after)).date().isoformat()),
+        ("keep", "[]"),
+        ("writers", "[]"),
+        ("holds", "[]"),
+        ("schema", "2"),
+    )
+    return "".join("{} = {}\n".format(name, value) for name, value in values)
+
+
+def _payload_env(data):
+    """Return a payload's variables, apart from rrun's own: the account's, the job's and `[env]`, later ones winning."""
+    account = pwd.getpwuid(os.getuid())
+    env = {
+        "HOME": account.pw_dir,
+        "USER": account.pw_name,
+        "LOGNAME": account.pw_name,
+        "SHELL": account.pw_shell,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+    }
+    # A direct job has no scheduler: whatever it holds comes from the session that started it.
+    if data["driver"] != "direct":
+        for name, value in os.environ.items():
+            # SLURM_JWT is the submitter's access token, and what a payload gets is logged, sealed and fetched.
+            if name != "SLURM_JWT" and (name.startswith(_JOB_PREFIXES) or name in _JOB_DEVICES):
+                env[name] = value
+    known = {"HOME": account.pw_dir, "USER": account.pw_name}
+    for name, value in data.get("env", {}).items():
+        env[name] = _ENV_REFERENCE.sub(lambda match: known[match.group(1) or match.group(2)], value)
+    return env
+
+
 def _cgroup_evidence():
     """Inspect a non-root unified cgroup and all descendants; fail closed."""
     lines = Path("/proc/self/cgroup").read_text().splitlines()
@@ -250,6 +481,42 @@ def _mounts_inside(scratch):
     return False
 
 
+def remove_folder(parent, name, identity, keep_owner=False):
+    """Remove one folder below an open parent; an attempt's owner record goes last, so what a kill leaves names it."""
+    record = ".rrun-owner.json"
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        if [info.st_dev, info.st_ino] != identity:
+            raise ValueError("cleanup directory changed during removal")
+        # A payload can leave folders without write access, as copies of the read-only snapshot are.
+        if stat.S_IMODE(info.st_mode) & 0o700 != 0o700:
+            os.fchmod(fd, 0o700)
+        with os.scandir(fd) as entries:
+            entries = list(entries)
+        for entry in entries:
+            if keep_owner and entry.name == record:
+                continue
+            info = entry.stat(follow_symlinks=False)
+            if info.st_dev != identity[0]:
+                raise ValueError("cleanup directory crosses a filesystem boundary")
+            if stat.S_ISDIR(info.st_mode):
+                remove_folder(fd, entry.name, [info.st_dev, info.st_ino])
+            else:
+                os.unlink(entry.name, dir_fd=fd)
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if [info.st_dev, info.st_ino] != identity:
+            raise ValueError("cleanup directory moved during removal")
+        left = os.listdir(fd) if keep_owner else []
+        if set(left) - {record}:
+            raise ValueError("scratch contents changed during removal")
+        if left:
+            os.unlink(record, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parent)
+
+
 def _cleanup(scratch, owner_path, owner, tracking):
     evidence = {"mechanism": tracking}
     parent_fd = None
@@ -278,15 +545,13 @@ def _cleanup(scratch, owner_path, owner, tracking):
         path = Path("/proc/self/fd") / str(scratch_fd)
         for directory, dirs, files in os.walk(path, followlinks=False, onerror=lambda e: (_ for _ in ()).throw(e)):
             for name in dirs + files:
-                item = Path(directory) / name
-                if item.is_symlink() or os.path.ismount(item):
-                    raise ValueError("symlink or mount in scratch")
-        if not shutil.rmtree.avoids_symlink_attacks:
-            raise ValueError("safe directory removal unavailable")
-        if not os.path.samestat(os.fstat(scratch_fd), os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)):
+                # A link is removed as a link and never followed, so only a mount could lead the removal outside.
+                if os.path.ismount(Path(directory) / name):
+                    raise ValueError("mount in scratch")
+        info = os.fstat(scratch_fd)
+        if not os.path.samestat(info, os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)):
             raise ValueError("scratch target changed")
-        shutil.rmtree(target)
-        os.unlink(owner_path)
+        remove_folder(parent_fd, leaf, [info.st_dev, info.st_ino], keep_owner=True)
         return {
             "schema": 1,
             "state": "removed",
@@ -322,6 +587,8 @@ def run(run_dir, job_name):
     if data["dir_run"] != run_dir:
         raise ValueError("run directory mismatch")
     job = data["jobs"][job_name]
+    # A retry's script gives its own resources as -X options, which a launcher that predates them ignores.
+    retry = getattr(sys, "_xoptions", {})
     stem, job_id, index = identity(data["driver"], job["array"], os.environ)
     state = Path(run_dir) / "state"
     term_at = [None]
@@ -350,12 +617,22 @@ def run(run_dir, job_name):
         cleanup_path,
         {"schema": 1, "state": "pending", "reason": "attempt in progress", "scratch_path": None, "evidence": {}},
     )
+    # The folder once mkdir made it, and whether its inside record is complete.
     scratch = None
+    recorded = False
+    failure = None
     code = 1
+    logs = Path(run_dir) / "logs"
     owner_path = state / ("scratch_owner." + stem + ".json")
     owner = None
+    link = os.path.join(run_scratch(run_dir), stem)
     try:
-        path = os.path.join(data["scratch_place"] or data["node_scratch"], "rrun-" + secrets.token_hex(16))
+        kind, parent = scratch_location(data)
+        settings = data.get("scratch") or {}
+        if settings.get("min_free_bytes"):
+            _check_floor(parent, settings["min_free_bytes"], settings["quota_free_command"])
+        _make_parents(kind, settings.get("place", parent), parent)
+        path = link if parent == run_scratch(run_dir) else os.path.join(parent, "rrun-" + secrets.token_hex(16))
         owner = {
             "schema": 1,
             "run_id": data["run_id"],
@@ -364,30 +641,67 @@ def run(run_dir, job_name):
             "host": socket.gethostname(),
             "scratch_path": path,
         }
-        _write(owner_path, json.dumps(owner, sort_keys=True) + "\n", durable=True)
+        # Written whole or not at all, and before mkdir: recovery removes only a folder that this record names.
+        temporary = state / (".scratch_owner." + stem)
+        _write(temporary, json.dumps(owner, sort_keys=True) + "\n", durable=True)
+        os.replace(str(temporary), str(owner_path))
+        _sync_directory(state)
         os.mkdir(path, mode=0o700)
         scratch = path
         _json(Path(scratch) / ".rrun-owner.json", owner)
+        recorded = True
         _replace_json(
             cleanup_path,
             {"schema": 1, "state": "pending", "reason": "attempt in progress", "scratch_path": scratch, "evidence": {}},
         )
-        env = {
+        if settings.get("owner"):
+            _write(
+                Path(scratch) / ".scratch-owner.toml",
+                _owner_toml(data, job_name, stem, scratch, retry.get("rrun_walltime")),
+            )
+        if link != scratch:
+            os.symlink(scratch, link)
+        cache = data.get("dir_cache")
+        if cache:
+            try:
+                os.mkdir(cache)
+            except FileExistsError:
+                pass
+            else:
+                place = os.stat(os.path.dirname(cache))
+                if data.get("shared_group") and place.st_mode & stat.S_IWGRP:
+                    try:
+                        os.chown(cache, -1, place.st_gid)
+                    except PermissionError:
+                        # The account is not in that group, as in a place that everybody can write.
+                        pass
+                    os.chmod(cache, 0o2775)
+            if not os.path.isdir(cache) or not os.access(cache, os.W_OK | os.X_OK):
+                raise ValueError("cache folder is not a writable folder: " + cache)
+        env = _payload_env(data)
+        own = {
             "DIR_RUN": run_dir,
             "DIR_SNAPSHOT": data["dir_snapshot"],
             "DIR_OUTPUT": data["dir_output"],
+            # Never the link in the run folder: find, tar and mv act on the link itself, and sockets need a short path.
             "DIR_SCRATCH": scratch,
             "TMPDIR": scratch,
+            "DIR_CACHE": cache or "",
             "DIR_CHECKPOINT": data["dir_checkpoint"],
             "DIR_RESUME_CHECKPOINT": data["dir_resume_checkpoint"] or "",
             "RUN_ID": data["run_id"],
             "RUN_JOB": job_name,
             "RUN_TASK_INDEX": index,
-            "RUN_CPUS": str(job["cpus"]),
+            "RUN_CPUS": str(retry.get("rrun_cpus", job["cpus"])),
         }
+        env.update(own)
         if term_at[0] is not None:
             raise InterruptedError("terminated before payload start")
-        logs = Path(run_dir) / "logs"
+        # One line per variable: a JSON string keeps a newline or an undecodable byte on its own line.
+        _write(
+            logs / (job_name + "." + stem + ".env"),
+            "".join("{}={}\n".format(name, json.dumps(env[name])) for name in sorted(env)),
+        )
         with open(logs / (job_name + "." + stem + ".out"), "xb") as out, open(
             logs / (job_name + "." + stem + ".err"), "xb"
         ) as err:
@@ -440,23 +754,40 @@ def run(run_dir, job_name):
                 proc.stdout.close()
                 proc.stderr.close()
         seal(data)
-    except InterruptedError:
+    except InterruptedError as exc:
         code = 143
+        failure = str(exc)
     except (OSError, ValueError) as exc:
+        failure = str(exc)
         print("launcher error: {}".format(exc), flush=True)
     finally:
-        cleanup = (
-            _cleanup(scratch, owner_path, owner, data["process_tracking"])
-            if scratch and owner
-            else {
+        # A payload that never started wrote nothing to its log, so the reason goes there, where `rrun logs` looks.
+        if failure is not None and child[0] is None:
+            try:
+                with open(logs / (job_name + "." + stem + ".err"), "a", encoding="utf-8") as stream:
+                    stream.write("launcher error: {}\n".format(failure))
+            except (OSError, ValueError):
+                pass
+        if recorded:
+            cleanup = _cleanup(scratch, owner_path, owner, data["process_tracking"])
+        else:
+            # Recovery decides about a folder that has no complete inside record; no folder leaves nothing to remove.
+            cleanup = {
                 "schema": 1,
-                "state": "pending",
-                "reason": "scratch setup incomplete",
-                "scratch_path": scratch,
+                "state": "pending" if scratch else "not_created",
+                "reason": failure or "the attempt ended before its scratch folder was ready",
+                "scratch_path": None,
                 "evidence": {},
             }
-        )
         _replace_json(cleanup_path, cleanup)
+        # The link and the outside owner record go only once the receipt says that the folder is gone.
+        if cleanup["state"] == "removed":
+            try:
+                if link != scratch and os.path.islink(link) and os.readlink(link) == scratch:
+                    os.unlink(link)
+                os.unlink(owner_path)
+            except OSError as exc:
+                print("launcher error: cannot remove the scratch link or owner record: {}".format(exc), flush=True)
         _write(state / ("exit_status." + stem), str(code) + "\n")
         signal.signal(signal.SIGTERM, old_handler)
     return code

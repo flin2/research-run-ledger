@@ -71,6 +71,36 @@ def test_dry_run_no_site_session_and_no_registration(project, monkeypatch, capsy
         assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
 
 
+def test_pins_file_gives_the_spec_of_the_same_table(project, capsys):
+    built = '[pins.environment]\nname="env"\nbuilt=2026-12-01T10:00:00Z\n'
+    inputs = '[[pins.input]]\nname="loans"\nidentity="v1"\nrows=3\n'
+    spec = project / "submit.toml"
+    spec.write_text(spec.read_text() + built + inputs)
+    git(project, "commit", "-qam", "pins")
+    status, output = invoke(capsys, "submit.toml", "--dry-run")
+    assert status == 0, output
+    expected = output["result"]["spec_text"]
+    pins = {
+        "environment": {"name": "env", "built": "2026-12-01T10:00:00+00:00"},
+        "input": [{"name": "loans", "identity": "v1", "rows": 3}],
+    }
+    assert output["result"]["spec"]["pins"] == pins
+
+    # The files lie outside the project and are not committed.
+    files = {"pins.toml": (built + inputs).replace("pins.", ""), "pins.json": json.dumps(pins), "none.json": "{}"}
+    for name, content in files.items():
+        (project.parent / name).write_text(content)
+        status, output = invoke(capsys, "submit.toml", "--dry-run", "--pins", str(project.parent / name))
+        assert status == 0, output
+        if name == "none.json":
+            # The file takes the place of the spec's table, and an empty table is left out.
+            assert "pins" not in output["result"]["spec"]
+        else:
+            assert output["result"]["spec_text"] == expected
+    status, output = invoke(capsys, "submit.toml", "--dry-run", "--pins", str(project.parent / "pins.yaml"))
+    assert status == 2 and ".toml or .json" in output["error"]["message"]
+
+
 def test_submit_without_spec_leaves_store_absent(project, capsys):
     store = project.parent / "store"
     assert not store.exists()
@@ -143,6 +173,32 @@ def test_findings_block_and_waiver_is_carried(project, capsys):
     assert finding["waived"] and finding["waiver_reason"] == "fixture" and finding["waiver_actor"]
 
 
+@pytest.mark.parametrize(
+    "places,words",
+    [
+        ({"fast": "/site/fast", "big": "/site/big"}, ("among fast, big", "--scratch", "'default'")),
+        ({}, ("no scratch place and no node scratch", "capabilities.node_scratch")),
+    ],
+    ids=["two-places", "no-place"],
+)
+def test_run_without_a_scratch_to_use_is_refused_before_registration(
+    project, monkeypatch, capsys, tool_env, places, words
+):
+    import rrun.common.session
+
+    def fail(*args, **kwargs):
+        raise AssertionError("site session opened")
+
+    monkeypatch.setattr(rrun.common.session, "open_site_session", fail)
+    storage = {"root": "/site/runs", "scratch": places}
+    write_site(tool_env, "test", tables={"scheduler": {"driver": "slurm"}, "storage": storage})
+    for flags in (["--dry-run"], []):
+        status, output = invoke(capsys, "submit.toml", *flags)
+        assert status != 0 and output["error"]["code"] == "spec_invalid", output
+        assert all(word in output["error"]["message"] for word in words), output
+    assert not (project.parent / "store/store.sqlite3").exists()
+
+
 def test_storage_resolver_not_run(project, capsys, tool_env):
     write_site(
         tool_env,
@@ -156,7 +212,8 @@ def test_storage_resolver_not_run(project, capsys, tool_env):
 
 @pytest.mark.parametrize("driver", ["slurm", "torque"])
 def test_three_job_plan_commands_are_accepted(project, capsys, tool_env, scheduler, driver):
-    write_site(tool_env, "test", tables={"scheduler": {"driver": driver}, "storage": {"root": "/site/runs"}})
+    storage = {"root": "/site/runs", "scratch": {"fast": "/site/scratch"}}
+    write_site(tool_env, "test", tables={"scheduler": {"driver": driver}, "storage": storage})
     (project / "submit.toml").write_text("""kind="validation"
 entrypoint="run.sh"
 [resources]

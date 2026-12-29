@@ -128,14 +128,29 @@ def test_legacy_registration_replays_after_restore(store, tmp_path):
     client = Client(tmp_path / "client", transport, {"kind": "person", "user": "alice"})
     original = client.register("run.register", registration())
     assert original["ok"]
+    # A later run of the same files from another commit, as after a revert.
+    other, later = "e" * 40, "alpha/20261205T1201Z-abcdef"
+    again = registration(later)
+    again["token"] = "f" * 32
+    again["snapshot"].update(
+        directory_name=other[:12] + "-" + DIGEST[:12], anchor_commit=other, repositories=[["alpha", other]]
+    )
+    repeated = client.register("run.register", again)
+    assert repeated["ok"], repeated
+    moved = registration("alpha/20261205T1202Z-abcdef")
+    moved["snapshot"]["repositories"].append(["beta", other])
+    assert "repository paths differ" in store.serve(request("run.register", moved))["error"]["message"]
     install_database(store, source)
     assert not client.query("run.submission", {"handle": RUN, "project_id": None})["ok"]
 
     report = replay(client)
-    assert not report["refused"]
-    assert [entry["commit_seq"] for entry in report["applied"]] == [original["commit_seq"]]
+    assert not report["refused"] and not report["held"]
+    assert [entry["commit_seq"] for entry in report["applied"]] == [original["commit_seq"], repeated["commit_seq"]]
     restored = client.query("run.submission", {"handle": RUN, "project_id": None})
     assert restored["result"]["run"]["run_id"] == RUN
+    submission = client.query("run.submission", {"handle": later, "project_id": None})["result"]["submission"]
+    assert submission["snapshot"]["directory_name"] == registration()["snapshot"]["directory_name"]
+    assert submission["repositories"] == [{"layout_path": "alpha", "commit_id": other}]
 
 
 def test_incomplete_receipts_are_atomic(store):

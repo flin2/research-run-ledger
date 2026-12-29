@@ -16,4 +16,5 @@ driver = "direct"
 
 [storage]
 root = "/home/alice/rrun-jobs"
-scratch = { default = "/home/alice/rrun-scratch" }
+# Scratch in the run folder needs nothing else. docs/sites.md lists the other places.
+scratch = { default = "$DIR_RUN/scratch/tmp" }

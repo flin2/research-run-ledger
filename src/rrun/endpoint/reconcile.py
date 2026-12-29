@@ -25,6 +25,21 @@ SACCT_USAGE_FIELDS = SACCT_USAGE_FIELDS_NO_RESTARTS + ",Restarts"
 _SACCT_FORMATS = {SACCT_FIELDS: SACCT_FIELDS_NO_RESTARTS, SACCT_USAGE_FIELDS: SACCT_USAGE_FIELDS_NO_RESTARTS}
 _SACCT_HAS_RESTARTS = {}
 _SACCT_LOCK = Lock()
+# The states in which Slurm has ended an attempt, also one that it requeued or whose node failed.
+_SLURM_ENDED = frozenset(
+    (
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "TIMEOUT",
+        "OUT_OF_MEMORY",
+        "NODE_FAIL",
+        "PREEMPTED",
+        "REQUEUED",
+        "DEADLINE",
+        "BOOT_FAIL",
+    )
+)
 _INVALID_RESTARTS = re.compile(rb'^sacct: error: Invalid field requested: "Restarts"\s*$', re.MULTILINE)
 
 
@@ -127,7 +142,14 @@ def direct_seal(args, ctx):
         count = sum(1 for value in snapshot.values() if stat.S_ISREG(value[0]))
         if count > maximum:
             return {"status": "too_large", "file_count": count}
-        seal.seal(root)
+
+        def report(message):
+            # This seal has no job log of its own; the line is written before the trees are sealed.
+            with (root / "logs" / "reconcile.share.log").open("a", encoding="utf-8") as out:
+                os.fchmod(out.fileno(), 0o640)
+                out.write(message + "\n")
+
+        seal.seal(root, report=report)
         return {"status": "sealed", "file_count": count}
 
 
@@ -172,6 +194,9 @@ def inspect_state(args, ctx):
                         "error": "cleanup receipt is missing",
                     }
                 )
+            for item in cleanup:
+                if item["attempt"] in owners:
+                    item["owner_path"] = owners[item["attempt"]]
             submissions = []
             for marker in markers:
                 if not marker["name"].endswith(".started"):
@@ -184,14 +209,14 @@ def inspect_state(args, ctx):
                     submissions.append({"name": name, "intent": intent})
                 except (OSError, ValueError, UnicodeError, AttributeError) as exc:
                     submissions.append({"name": name, "error": str(exc)})
+            from . import launcher
+
             try:
                 launch = json.loads(_read_file(root, "launch.json", _MAX_RECEIPT))
-                scratch_place = launch.get("scratch_place")
-                node_scratch = launch.get("node_scratch")
-                node_local = not bool(scratch_place) if scratch_place or node_scratch else None
-                scratch_root = node_scratch if node_local else scratch_place
+                kind, scratch_root = launcher.scratch_location(launch)
+                node_local = kind == "node" if scratch_root else None
                 frozen_driver = launch.get("driver")
-            except (OSError, ValueError, AttributeError):
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 node_local = None
                 scratch_root = None
                 frozen_driver = None
@@ -271,7 +296,8 @@ def _slurm_evidence(args, state, attempt, owner):
             matched = known_id == scheduler_id or (known_id == base and _array_contains(job["array_spec"], int(index)))
         if matched:
             matches.append(job)
-    if len(matches) != 1:
+    # An abandoned run may never have learned a job's ID; the attempt's own record in the run's folder names it then.
+    if len(matches) != 1 and (matches or not args.get("abandoned")):
         raise ValueError("attempt does not uniquely match a registered payload job or array task")
     started = int(_read_file(state, "attempt_started." + attempt, 64).strip())
     commands = args["commands"]
@@ -306,7 +332,7 @@ def _slurm_evidence(args, state, attempt, owner):
     if len(matches) != 1:
         raise ValueError("terminal accounting for this attempt is not uniquely confirmed")
     row = matches[0]
-    if row[2].split()[0].rstrip("+").upper() not in {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY"}:
+    if row[2].split()[0].rstrip("+").upper() not in _SLURM_ENDED:
         raise ValueError("accounting state does not certify stopped writers")
     for name in os.listdir(state):
         other = re.fullmatch(
@@ -335,8 +361,8 @@ def _slurm_evidence(args, state, attempt, owner):
             or ("DRAIN" in flags and (not reason or re.search(r"kill.*fail|fail.*kill", reason[1], re.I)))
         ):
             raise ValueError("Slurm node cannot confirm termination")
-    host = str(owner.get("host", "")).split(".", 1)[0]
-    if len(seen) != int(count) or host not in {node.split(".", 1)[0] for node in seen}:
+    host = None if owner is None else str(owner.get("host", "")).split(".", 1)[0]
+    if len(seen) != int(count) or (host is not None and host not in {node.split(".", 1)[0] for node in seen}):
         raise ValueError("incomplete node status or owner host mismatch")
     return {
         "job_id": scheduler_id,
@@ -354,9 +380,16 @@ def _direct_evidence(args, attempt, owner):
     from . import launcher
 
     match = re.fullmatch(r"(direct-[0-9a-f]{12})\.r[0-9]+", attempt)
-    if not match or args["job_ids"].count({"id": match[1], "array_spec": None}) != 1:
+    registered = args["job_ids"].count({"id": match[1], "array_spec": None}) if match else 0
+    if not match or (registered != 1 and (registered or not args.get("abandoned"))):
         raise ValueError("attempt does not uniquely match a registered direct job")
-    if owner.get("host") != socket.gethostname():
+    if owner is None:
+        # Another host finds no such unit, whether the job is over or only starting.
+        from .server import identity
+
+        if args.get("host") != identity()["host"]:
+            raise ValueError("only the host that the run recorded can confirm its direct job: " + str(args.get("host")))
+    elif owner.get("host") != socket.gethostname():
         raise ValueError("direct scratch owner is on another host")
     unit = "rrun-" + match[1] + ".service"
     properties = {"LoadState", "ActiveState", "KillMode", "ControlGroup"}
@@ -404,22 +437,62 @@ def _direct_evidence(args, attempt, owner):
 
 
 def _check_scratch(path, tree):
-    from pathlib import Path
+    from . import launcher
 
-    for line in Path("/proc/self/mountinfo").read_text().splitlines():
-        fields = line.split()
-        if len(fields) < 10 or "-" not in fields:
-            raise ValueError("unreadable mount table")
-        mount = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4])
-        if os.path.commonpath((path, mount)) == path:
-            raise ValueError("scratch contains a mount point")
+    if launcher._mounts_inside(path):
+        raise ValueError("scratch contains a mount point")
     for directory, dirs, files in os.walk(tree, followlinks=False, onerror=lambda error: (_ for _ in ()).throw(error)):
         for name in dirs + files:
-            item = os.path.join(directory, name)
-            if os.path.islink(item) or os.path.ismount(item):
-                raise ValueError("scratch contains a symlink or mount")
+            # A link is removed as a link and never followed, so only a mount could lead the removal outside.
+            if os.path.ismount(os.path.join(directory, name)):
+                raise ValueError("scratch contains a mount point")
             if (name == ".rrun-owner.json" and directory != tree) or name == ".xfer-owner":
                 raise ValueError("scratch contains an open child or transfer")
+
+
+def _check_inside(fd, owner):
+    """Accept a folder as this attempt's by its owner record, or as one whose creation or removal was cut short."""
+    try:
+        data = _read_file(fd, ".rrun-owner.json", _MAX_RECEIPT)
+    except FileNotFoundError:
+        data = b""
+    try:
+        if json.loads(data) == owner:
+            return
+    except ValueError:
+        pass
+    if not (
+        os.fstat(fd).st_uid == os.geteuid()
+        and set(os.listdir(fd)) <= {".rrun-owner.json"}
+        and (json.dumps(owner, sort_keys=True) + "\n").encode().startswith(data)
+    ):
+        raise ValueError("scratch is not empty and its inside owner record is missing or differs from the outside one")
+
+
+def check_above(folder):
+    """Refuse to take an attempt's folder as gone when the folder above it is missing too."""
+    if not os.path.isdir(folder):
+        raise ValueError("scratch cannot be checked, its file system may not be mounted; missing folder: " + folder)
+
+
+GONE = "the attempt is over and its scratch folder was already gone"
+
+
+def _removed(state_path, attempt, path, reason, evidence):
+    from . import launcher
+
+    value = {"schema": 1, "state": "removed", "reason": reason, "scratch_path": path, "evidence": evidence}
+    launcher._replace_json(state_path / ("cleanup." + attempt), value)
+    return {"attempt": attempt, "state": "removed", "path": path, "reason": reason}
+
+
+def _not_created(state_path, attempt, evidence):
+    from . import launcher
+
+    reason = "the attempt is over and its scratch folder was never created"
+    value = {"schema": 1, "state": "not_created", "reason": reason, "scratch_path": None, "evidence": evidence}
+    launcher._replace_json(state_path / ("cleanup." + attempt), value)
+    return {"attempt": attempt, "state": "not_created", "reason": reason}
 
 
 def _atomic_marker(path, data):
@@ -446,7 +519,6 @@ def recover_shared(args, ctx):
     """Recover one shared scratch only when all positive evidence is present."""
     import fcntl
     from pathlib import Path
-    import shutil
     from . import launcher
 
     if set(args) - {
@@ -459,6 +531,8 @@ def recover_shared(args, ctx):
         "since",
         "commands",
         "on_node",
+        "host",
+        "abandoned",
     } or not {
         "run_directory",
         "run_id",
@@ -479,6 +553,7 @@ def recover_shared(args, ctx):
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         state = os.open(str(state_path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         parent_fd = None
+        fd = None
         try:
             root_fd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
@@ -495,9 +570,7 @@ def recover_shared(args, ctx):
             on_node = args.get("on_node", False)
             if type(on_node) is not bool:
                 raise ValueError("invalid recovery mode")
-            effective_node = not bool(launch.get("scratch_place")) and bool(launch.get("node_scratch"))
-            if effective_node != on_node:
-                raise ValueError("scratch recovery is running on the wrong host")
+            kind, scratch_root = launcher.scratch_location(launch)
             receipt = json.loads(_read_file(state, "cleanup." + attempt, _MAX_RECEIPT))
             if receipt.get("state") == "removed":
                 return {
@@ -506,24 +579,43 @@ def recover_shared(args, ctx):
                     "path": receipt.get("scratch_path"),
                     "reason": receipt.get("reason"),
                 }
+            if receipt.get("state") == "not_created":
+                return {"attempt": attempt, "state": "not_created", "reason": receipt.get("reason")}
             if receipt.get("state") != "pending":
                 raise ValueError("cleanup receipt is invalid")
+            # A job that ended while it created the folder left no path in the receipt; the owner record has it.
+            interrupted = "scratch_path" in receipt and receipt["scratch_path"] is None
+
+            def confirm(owner):
+                if driver == "direct":
+                    return _direct_evidence(args, attempt, owner)
+                return _slurm_evidence(args, state, attempt, owner)
+
             owner_name = "scratch_owner." + attempt + ".json"
-            owner = json.loads(_read_file(state, owner_name, _MAX_RECEIPT))
-            target = receipt.get("scratch_path")
-            scratch_root = launch.get("node_scratch") if on_node else launch.get("scratch_place")
+            try:
+                owner = json.loads(_read_file(state, owner_name, _MAX_RECEIPT))
+            except FileNotFoundError:
+                if interrupted:
+                    # The owner record precedes mkdir, so there is no folder anywhere to look for.
+                    evidence = confirm(None)
+                    if os.path.lexists(str(state_path / owner_name)):
+                        raise ValueError("the attempt was still creating its scratch folder")
+                    return _not_created(state_path, attempt, evidence)
+                # Launchers up to 0.2.0 removed the record after the folder and before they wrote the receipt.
+                owner = None
+            if (kind == "node" and bool(scratch_root)) != on_node:
+                raise ValueError("scratch recovery is running on the wrong host")
+            target = owner.get("scratch_path") if interrupted else receipt["scratch_path"]
             if scratch_root != args["expected_root"]:
                 raise ValueError("frozen scratch root changed during recovery")
             if (
-                not isinstance(target, str)
-                or not isinstance(scratch_root, str)
+                not isinstance(scratch_root, str)
                 or not os.path.isabs(scratch_root)
                 or ".." in Path(scratch_root).parts
-                or os.path.dirname(target) != scratch_root
-                or not os.path.basename(target).startswith("rrun-")
+                or not launcher.is_attempt_scratch(target, scratch_root, attempt, str(root))
             ):
                 raise ValueError("scratch path is outside its frozen place")
-            if (
+            if owner is not None and (
                 owner.get("schema") != 1
                 or owner.get("run_id") != args["run_id"]
                 or owner.get("attempt") != attempt
@@ -531,12 +623,11 @@ def recover_shared(args, ctx):
                 or owner.get("job") != attempt.split(".", 1)[0]
             ):
                 raise ValueError("outside owner record differs from the attempt")
-            evidence = (
-                _direct_evidence(args, attempt, owner)
-                if driver == "direct"
-                else _slurm_evidence(args, state, attempt, owner)
-            )
+            evidence = confirm(owner)
             if on_node and driver == "slurm":
+                if owner is None:
+                    # No record names the node to look on, and the record went only after the folder.
+                    return _removed(state_path, attempt, target, GONE, evidence)
                 import socket
 
                 if (
@@ -545,40 +636,42 @@ def recover_shared(args, ctx):
                 ):
                     raise ValueError("node recovery job is not on the owner node")
             physical = os.path.join(os.path.realpath(scratch_root), os.path.basename(target))
-            # Node recovery can use the no-follow walk in an earlier run's frozen launcher.
-            parent_fd, leaf = launcher._open_scratch_parent(physical)
-            if not os.path.samestat(os.fstat(parent_fd), os.stat(scratch_root)):
-                raise ValueError("scratch root changed: " + scratch_root)
             marker_name = "reconcile.cleanup." + attempt + ".json"
+            if not on_node:
+                check_above(scratch_root)
             try:
-                fd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                parent_fd, leaf = launcher._open_scratch_parent(physical)
             except FileNotFoundError:
-                saved = json.loads(_read_file(state, marker_name, _MAX_RECEIPT))
-                if saved.get("owner") != owner or saved.get("path") != target:
+                # A node may clear its disk after each job, or give each job its own; elsewhere this is no answer.
+                if not on_node:
+                    raise
+            else:
+                if not os.path.samestat(os.fstat(parent_fd), os.stat(scratch_root)):
+                    raise ValueError("scratch root changed: " + scratch_root)
+                try:
+                    fd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+            if fd is None:
+                try:
+                    saved = json.loads(_read_file(state, marker_name, _MAX_RECEIPT))
+                except FileNotFoundError:
+                    if interrupted:
+                        return _not_created(state_path, attempt, evidence)
+                    return _removed(state_path, attempt, target, GONE, evidence)
+                if (owner is not None and saved.get("owner") != owner) or saved.get("path") != target:
                     raise ValueError("removal marker does not match the scratch owner")
-                value = {
-                    "schema": 1,
-                    "state": "removed",
-                    "reason": "target absent after a verified removal attempt",
-                    "scratch_path": target,
-                    "evidence": saved["evidence"],
-                }
-                launcher._replace_json(state_path / ("cleanup." + attempt), value)
-                return {"attempt": attempt, "state": "removed", "path": target, "reason": value["reason"]}
-            try:
-                inside = json.loads(_read_file(fd, ".rrun-owner.json", _MAX_RECEIPT))
-                if inside != owner:
-                    raise ValueError("inside and outside owner records differ")
-                _check_scratch(physical, "/proc/self/fd/" + str(fd))
-                current = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
-                if (current.st_dev, current.st_ino) != (os.fstat(fd).st_dev, os.fstat(fd).st_ino):
-                    raise ValueError("scratch target changed")
-            finally:
-                os.close(fd)
+                reason = "target absent after a verified removal attempt"
+                return _removed(state_path, attempt, target, reason, saved["evidence"])
+            if owner is None:
+                raise ValueError("scratch exists but its outside owner record is missing")
+            _check_inside(fd, owner)
+            _check_scratch(physical, "/proc/self/fd/" + str(fd))
+            current = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+            if not os.path.samestat(current, os.fstat(fd)):
+                raise ValueError("scratch target changed")
             if json.loads(_read_file(state, owner_name, _MAX_RECEIPT)) != owner:
                 raise ValueError("outside owner changed during preflight")
-            if not shutil.rmtree.avoids_symlink_attacks:
-                raise ValueError("safe directory removal unavailable")
             if not os.path.isdir("/proc/self/fd"):
                 raise ValueError("safe directory removal unavailable")
             marker = {
@@ -593,37 +686,37 @@ def recover_shared(args, ctx):
                 _atomic_marker(state_path / marker_name, marker_bytes)
             except FileExistsError:
                 saved = json.loads(_read_file(state, marker_name, _MAX_RECEIPT))
-                if any(saved.get(key) != marker[key] for key in ("owner", "path", "device", "inode")):
+                # Another login node can give a network file system another device number.
+                if any(saved.get(key) != marker[key] for key in ("owner", "path", "inode")):
                     raise ValueError("removal marker differs from the current scratch target")
-            shutil.rmtree("/proc/self/fd/{}/{}".format(parent_fd, leaf))
-            value = {
-                "schema": 1,
-                "state": "removed",
-                "reason": (
-                    "stopped systemd unit and matching owner records"
-                    if driver == "direct"
-                    else "terminal Slurm accounting, healthy nodes, and matching owner records"
-                ),
-                "scratch_path": target,
-                "evidence": evidence,
-            }
-            launcher._replace_json(state_path / ("cleanup." + attempt), value)
-            return {"attempt": attempt, "state": "removed", "path": target, "reason": value["reason"]}
+            launcher.remove_folder(parent_fd, leaf, [current.st_dev, current.st_ino], keep_owner=True)
+            reason = (
+                "stopped systemd unit and matching owner records"
+                if driver == "direct"
+                else "terminal Slurm accounting, healthy nodes, and matching owner records"
+            )
+            return _removed(state_path, attempt, target, reason, evidence)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             return {"attempt": attempt, "state": "pending", "reason": str(exc)}
         finally:
             os.close(state)
-            if parent_fd is not None:
-                os.close(parent_fd)
+            for opened in (fd, parent_fd):
+                if opened is not None:
+                    os.close(opened)
 
 
 OPS["reconcile_recover_shared"] = recover_shared
 
 
+def node_job_name(attempt):
+    import hashlib
+
+    return "rrun-clean-" + hashlib.sha256(attempt.encode()).hexdigest()[:12]
+
+
 def submit_node_recovery(args, ctx):
     """Submit one pinned recovery job; an ambiguous started job is never repeated."""
     import fcntl
-    import hashlib
     from pathlib import Path
     import shlex
     from . import submit
@@ -638,16 +731,19 @@ def submit_node_recovery(args, ctx):
         "since",
         "commands",
         "program",
+        "launcher",
         "python",
     }
-    if set(args) != fields or not isinstance(args["program"], str) or not isinstance(args["python"], str):
+    if set(args) - {"abandoned"} != fields or any(
+        not isinstance(args[key], str) for key in ("program", "launcher", "python")
+    ):
         raise ValueError("invalid node recovery request")
     root = Path(args["run_directory"])
     attempt = args["attempt"]
     if not isinstance(attempt, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?\.r[0-9]+", attempt):
         raise ValueError("invalid node recovery attempt")
     state_path = root / "state"
-    name = "rrun-clean-" + hashlib.sha256(attempt.encode()).hexdigest()[:12]
+    name = node_job_name(attempt)
     stem = "reconcile." + name
     state = os.open(str(state_path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -665,26 +761,28 @@ def submit_node_recovery(args, ctx):
         for key in ("run_directory", "run_id", "attempt", "expected_root", "job_ids", "user", "since", "commands")
     }
     node_args["on_node"] = True
+    if args.get("abandoned"):
+        node_args["abandoned"] = True
     source = base64.b64encode(args["program"].encode()).decode("ascii")
+    # The run's own launcher may be an older one without what this recovery calls, so the job carries the current one.
+    support = base64.b64encode(args["launcher"].encode()).decode("ascii")
     payload = base64.b64encode(json.dumps(node_args, sort_keys=True).encode()).decode("ascii")
-    bootstrap = """import base64, importlib.util, json, os, sys, types
+    bootstrap = """import base64, json, sys, types
 pkg = types.ModuleType("rrun"); pkg.__path__ = []; sys.modules["rrun"] = pkg
 ep = types.ModuleType("rrun.endpoint"); ep.__path__ = []; sys.modules["rrun.endpoint"] = ep
 server = types.ModuleType("rrun.endpoint.server"); server.OpError = Exception; sys.modules[server.__name__] = server
-args = json.loads(base64.b64decode(sys.argv[2]))
-path = os.path.join(args["run_directory"], "launcher.py")
-spec = importlib.util.spec_from_file_location("rrun.endpoint.launcher", path)
-launcher = importlib.util.module_from_spec(spec); sys.modules[spec.name] = launcher; spec.loader.exec_module(launcher)
-module = types.ModuleType("rrun.endpoint.reconcile"); module.__package__ = "rrun.endpoint"
-sys.modules[module.__name__] = module
-exec(compile(base64.b64decode(sys.argv[1]), "<reconcile>", "exec"), module.__dict__)
-result = module.recover_shared(args, None)
+def load(name, source):
+    module = types.ModuleType("rrun.endpoint." + name); module.__package__ = "rrun.endpoint"
+    sys.modules[module.__name__] = module
+    exec(compile(base64.b64decode(source), "<" + name + ">", "exec"), module.__dict__)
+    return module
+load("launcher", sys.argv[2])
+result = load("reconcile", sys.argv[1]).recover_shared(json.loads(base64.b64decode(sys.argv[3])), None)
 print(json.dumps(result, sort_keys=True))
-sys.exit(0 if result["state"] == "removed" else 1)
+sys.exit(0 if result["state"] in ("removed", "not_created") else 1)
 """
-    script = (
-        "#!/bin/sh\nexec " + " ".join(shlex.quote(v) for v in (args["python"], "-c", bootstrap, source, payload)) + "\n"
-    )
+    command = (args["python"], "-c", bootstrap, source, support, payload)
+    script = "#!/bin/sh\nexec " + " ".join(shlex.quote(v) for v in command) + "\n"
     job = {"name": name, "user": args["user"], "since": args["since"], "direct_job_id": None}
     intent = json.dumps({"node": node, "script": script, "run_id": args["run_id"]}, sort_keys=True).encode()
     with (state_path / "submit.lock").open("a+") as lock:

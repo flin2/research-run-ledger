@@ -161,9 +161,6 @@ def render_submit(job, *, run_id, run_dir, script):
     """Render a Slurm header and argv without contacting a scheduler."""
     from ._scheduler import dependencies, duration, submission_resources
 
-    resources = submission_resources(
-        "slurm", job, {"cpus", "memory", "walltime", "nodes", "tasks", "gpus", "partition", "account", "qos"}
-    )
     flags = {
         "cpus": "cpus-per-task",
         "memory": "mem",
@@ -174,7 +171,10 @@ def render_submit(job, *, run_id, run_dir, script):
         "partition": "partition",
         "account": "account",
         "qos": "qos",
+        "exclude_nodes": "exclude",
+        "only_nodes": "nodelist",
     }
+    resources = submission_resources("slurm", job, set(flags))
     directives = []
     for key in sorted(resources):
         value = resources[key]

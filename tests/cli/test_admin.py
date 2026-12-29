@@ -153,7 +153,7 @@ def test_sites_config_defaults_and_errors(setup):
         return next(item for item in values if item["key"] == "defaults.retrieval_root")
 
     assert setting() == {"key": "defaults.retrieval_root", "value": "runs", "source": "default"}
-    file.write_text(file.read_text() + 'retrieval_root = "runs"\n')
+    file.write_text(file.read_text().replace("[defaults]\n", '[defaults]\nretrieval_root = "runs"\n'))
     assert setting()["source"] == "project"
 
 
@@ -480,7 +480,7 @@ def test_ledger_recovery_checks_foreign_registration_left_in_spool(setup):
     refusal = invoke(setup, "ledger", "init", "--store-id", saved["id"], code=2)
     assert "already holds another project" in refusal["error"]["message"]
     assert file.read_bytes() == before
-    assert "ledger" not in tomllib.loads((beta / ".rrun/project.toml").read_text())
+    assert tomllib.loads((beta / ".rrun/project.toml").read_text())["ledger"] == {"name": "default"}
     assert not (Path(env["XDG_STATE_HOME"]) / "rrun" / "bound").exists()
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT project_id FROM projects").fetchall() == [(project["id"],)]

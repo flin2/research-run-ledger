@@ -10,6 +10,7 @@ import stat
 
 from rrun.codes import LedgerError
 from rrun.common.checkpoints import checkpoint
+from rrun.common.sites import claim_arguments
 from rrun.endpoint import stage
 from rrun.mover.builtin import _request
 from rrun.mover.compare import compare_identity, compare_receipt, files_from
@@ -63,6 +64,7 @@ def place_snapshot(transfer, *, site, session, resolved, snapshot, store_id, yes
         "project": resolved["project_key"],
         "snapshot": snapshot.directory_name,
         "token": run["intent_token_id"],
+        **claim_arguments(site),
     }
     prepare = {**args, "transfer": True}
     destination = _request(session, "stage_prepare", prepare)["path"]

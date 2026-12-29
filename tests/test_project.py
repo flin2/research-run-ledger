@@ -146,18 +146,19 @@ def test_find_project_in_linked_worktree(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "field,value",
+    "field,value,refused",
     [
-        ("name", '"default"'),
-        ("name", '"../elsewhere"'),
-        ("name", '"not--a--name"'),
-        ("id", '"' + "A" * 32 + '"'),
-        ("id", '"123"'),
-        ("path", '"/absolute"'),
-        ("path", '""'),
+        # The central ledger is chosen by its name alone, so the ID beside it is what gets refused.
+        ("name", '"default"', "id"),
+        ("name", '"../elsewhere"', "name"),
+        ("name", '"not--a--name"', "name"),
+        ("id", '"' + "A" * 32 + '"', "id"),
+        ("id", '"123"', "id"),
+        ("path", '"/absolute"', "path"),
+        ("path", '""', "path"),
     ],
 )
-def test_project_reader_checks_ledger_binding_fields(tmp_path, field, value):
+def test_project_reader_checks_ledger_binding_fields(tmp_path, field, value, refused):
     init_project(tmp_path, key="example")
     path = tmp_path / PROJECT_FILENAME
     fields = {"name": '"example"', "id": '"' + "a" * 32 + '"'}
@@ -169,4 +170,4 @@ def test_project_reader_checks_ledger_binding_fields(tmp_path, field, value):
     with pytest.raises(codes.LedgerError) as error:
         read_project(tmp_path)
     assert error.value.code == "project_file_invalid"
-    assert error.value.details["key"] == "ledger." + field
+    assert error.value.details["key"] == "ledger." + refused

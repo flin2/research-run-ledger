@@ -8,6 +8,7 @@ from dataclasses import replace
 import fcntl
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import tempfile
 
@@ -31,9 +32,9 @@ from rrun.sites.project import (
     LEGACY_PROJECT_FILENAME,
     PROJECT_FILENAME,
     LedgerBinding,
+    choose_binding,
     current_project,
     find_project,
-    forget_binding,
     ignore_ledger_directory,
     is_ledger_name,
     project_file,
@@ -44,10 +45,12 @@ from rrun.sites.project import (
 from rrun.store import Store, open_ledger_database, require_ledger_database
 from rrun.store.handover import check_conflict
 from rrun.store.locks import FileLock, install_marker_path, maintenance_lock_path
+from rrun.store.queries import run_headline, saved_runs
 from rrun.store.serve import check_recovery_project
 
 
 _OPTIONAL_HOME_ERRORS = {"store_unreachable", "store_too_old", "site_unknown"}
+_FINISHED = {"succeeded", "failed", "cancelled", "abandoned"}
 
 
 def _create_local(directory: Path, name: str, *, in_project: bool = False) -> LedgerBinding:
@@ -83,8 +86,8 @@ def _identity(binding: LedgerBinding) -> dict:
 
 
 @contextmanager
-def _project_for_update():
-    root = find_project(Path.cwd()).root
+def project_for_update(root=None):
+    root = find_project(Path.cwd()).root if root is None else root
     descriptor = os.open(root, os.O_RDONLY)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
@@ -150,10 +153,13 @@ def _earlier_runs(config, home, project_id):
 
 
 def _join_project(config, path, project):
+    """Give the binding that joins the project at path, or None where that project chose the central ledger."""
     if not path.is_dir():
         raise LedgerError("ledger_missing", f"project directory {path} does not exist")
     other = find_project(path)
     if other.ledger is None:
+        if other.default_ledger:
+            return None
         raise LedgerError("ledger_missing", f"project at {other.root} has no ledger binding")
     joined = resolve_ledger(config, project=other)
     binding = other.ledger
@@ -169,44 +175,39 @@ def _project_path(value):
     return None
 
 
-def _in_project_binding(args, project):
+def _in_project_binding(project, name, store_id):
     relative_base = ".rrun/ledgers"
     directory = project_ledger_root(project) / relative_base
-    if args.store_id is None:
-        name = project.key if args.name is None else args.name
-        binding = _create_local(directory, name, in_project=True)
+    if store_id is None:
+        binding = _create_local(directory, project.key if name is None else name, in_project=True)
     else:
         matches = [
             binding
             for binding in managed_bindings(directory)
-            if binding.id == args.store_id and args.name in (None, binding.name)
+            if binding.id == store_id and name in (None, binding.name)
         ]
         if len(matches) != 1:
-            raise LedgerError("ledger_missing", f"no unique in-project ledger has store ID {args.store_id}")
+            raise LedgerError("ledger_missing", f"no unique in-project ledger has store ID {store_id}")
         binding = matches[0]
     return replace(binding, path=relative_base)
 
 
-def _binding_to_init(args, config, home, project, managed):
-    name = project.key if args.name is None else args.name
-    if args.join is not None:
-        joined = resolve_ledger(config, args.join, use_project=False)
-        return LedgerBinding(joined.name, joined.expected_store_id)
-    if args.store_id is not None:
-        if args.name is None:
-            bindings = (
-                managed_bindings(managed)
-                if managed is not None
-                else [LedgerBinding(row["name"], row["id"]) for row in remote_ledger_rows(config, home)]
-            )
-            matches = [binding for binding in bindings if binding.id == args.store_id]
-            if not matches:
-                raise LedgerError("ledger_missing", f"no managed ledger has store ID {args.store_id}")
-            if len(matches) > 1:
-                raise ToolError("usage", "multiple ledgers have this store ID; specify --name", exit_class="usage")
-            return matches[0]
-        return LedgerBinding(name, args.store_id)
-    return _create(config, home, name, managed)
+def _binding_to_init(config, home, project, managed, name, store_id):
+    if store_id is None:
+        return _create(config, home, project.key if name is None else name, managed)
+    if name is not None:
+        return LedgerBinding(name, store_id)
+    bindings = (
+        managed_bindings(managed)
+        if managed is not None
+        else [LedgerBinding(row["name"], row["id"]) for row in remote_ledger_rows(config, home)]
+    )
+    matches = [item for item in bindings if item.id == store_id]
+    if not matches:
+        raise LedgerError("ledger_missing", f"no managed ledger has store ID {store_id}")
+    if len(matches) > 1:
+        raise ToolError("usage", "multiple ledgers have this store ID; specify --name", exit_class="usage")
+    return matches[0]
 
 
 def _recover(client, config, ledger, project):
@@ -239,90 +240,196 @@ def _recover(client, config, ledger, project):
         raise
 
 
-def init(args):
-    _require_no_selector(args)
-    if args.join is not None and args.name is not None:
-        raise ToolError("usage", "--name cannot be combined with --join", exit_class="usage")
-    if args.join is not None and args.store_id is not None:
-        raise ToolError("usage", "--store-id cannot be combined with --join", exit_class="usage")
-    if args.join == "default":
-        raise ToolError("usage", "use ledger unbind to select the default ledger", exit_class="usage")
-    if args.name is not None and not is_ledger_name(args.name):
-        raise ToolError("usage", "a ledger name must be a project key other than 'default'", exit_class="usage")
-    if args.store_id is not None and not is_store_id(args.store_id):
-        raise ToolError("usage", "--store-id requires 32 lowercase hexadecimal characters", exit_class="usage")
-    config = load_ledger_config()
+def require_choice(config, project):
+    """Refuse a project without a ledger choice where the workstation wants a ledger for each project."""
+    if project.ledger is None and not project.default_ledger and config.values["store"]["new_projects"] == "own":
+        raise LedgerError(
+            "ledger_missing",
+            f"project at {project.root} has not chosen a ledger, and store.new_projects is 'own'",
+            fix="rrun ledger init (its own), rrun ledger init --join .. (a parent's) "
+            "or rrun ledger init --default (the central one)",
+        )
+
+
+def parent_hint(project):
+    """Name the command that joins an enclosing project's choice instead."""
+    try:
+        parent = find_project(project.root.parent)
+    except LedgerError:
+        return None
+    if parent.ledger is None and not parent.default_ledger:
+        return None
+    command = f"rrun ledger init --join {shlex.quote(os.path.relpath(parent.root, Path.cwd()))}"
+    return f"To join the ledger of the project at {parent.root} instead, run {command}."
+
+
+def _require_finished(config, project, binding):
+    """Keep a project on a ledger inside its own folder while that ledger holds unfinished runs."""
+    ledger = resolve_ledger(config, project=project, binding=binding)
+    if not ledger.path.is_relative_to(project_ledger_root(project)):
+        return
+    check_conflict(ledger.path)
+    with closing(open_ledger_database(ledger.path / "store.sqlite3", binding.id, mode="ro")) as connection:
+        connection.row_factory = sqlite3.Row
+        unfinished = [
+            row["run_id"]
+            for row in saved_runs(connection)
+            if row["site_data_state"] in ("present", "cleaning") or run_headline(row)[0] not in _FINISHED
+        ]
+    if unfinished:
+        names = ", ".join(unfinished[:3]) + (f" and {len(unfinished) - 3} more" if len(unfinished) > 3 else "")
+        raise LedgerError(
+            "project_bound",
+            f"ledger {binding.directory_name} inside the project holds unfinished runs ({names}), "
+            "which no selector would reach; finish and clean them first",
+            fix="rrun ls --all",
+            runs=unfinished,
+        )
+
+
+def _way_back(config, project, previous):
+    """Give the selector that still reaches an earlier choice's runs, if one does, and the command that goes back."""
+    if previous is None:
+        return "--ledger default", "rrun ledger init --default"
+    if previous.path is None:
+        return f"--ledger {previous.directory_name}", f"rrun ledger init --join {previous.directory_name}"
+    path = resolve_ledger(config, project=project, binding=previous).path
+    if path.is_relative_to(project_ledger_root(project)):
+        return None, f"rrun ledger init --in-project --store-id {previous.id}"
+    return None, f"rrun ledger init --join {shlex.quote(os.path.relpath(path.parents[2], Path.cwd()))}"
+
+
+def choose(args, config, project, *, join=None, default=False, name=None, in_project=False, store_id=None, new=False):
+    """Make the project's ledger choice, its own ledger unless join or default says otherwise.
+
+    The ledger holds the project before the file changes, so an interruption leaves the earlier choice working.
+
+    new marks a project without earlier runs. Returns the rewritten project and the result.
+    """
     home = store_home(config)
-    with _project_for_update() as project:
-        creating = args.join is None and args.store_id is None
-        if creating and project.ledger is not None:
-            raise LedgerError("project_bound", f"project already uses ledger {project.ledger.directory_name}")
-        legacy = project_file(project.root).name == LEGACY_PROJECT_FILENAME
-        joined_path = _project_path(args.join) if args.join is not None else None
-        joined = _join_project(config, joined_path, project) if joined_path is not None else None
-        in_project = args.in_project or (joined is not None and joined.path is not None)
+    previous = project.ledger
+    legacy = project_file(project.root).name == LEGACY_PROJECT_FILENAME
+    joined = None
+    if join is not None:
+        joined_path = _project_path(join)
+        if joined_path is not None:
+            joined = _join_project(config, joined_path, project)
+            default = joined is None
+        else:
+            named = resolve_ledger(config, join, use_project=False)
+            joined = LedgerBinding(named.name, named.expected_store_id)
+    creating = not default and joined is None and store_id is None
+    if creating and previous is not None:
+        # This choice is made already: it would add a second ledger in the folder, or one of the same name on the home.
+        wanted = name or project.key
+        if previous.path is not None if in_project else (previous.path, previous.name) == (None, wanted):
+            raise LedgerError("project_bound", f"project already uses ledger {previous.directory_name}")
+    if previous is not None and previous.path is not None:
+        if previous.id != (joined.id if joined is not None else store_id):
+            _require_finished(config, project, previous)
+    in_project = in_project or (joined is not None and joined.path is not None)
+    earlier = None
+    if not default:
         try:
             earlier = _earlier_runs(config, home, project.id)
         except (LedgerError, ToolError) as exc:
             if not in_project or home == "local" or exc.code not in _OPTIONAL_HOME_ERRORS:
                 raise
-            earlier = None
-        update = nullcontext() if in_project else _managed_update(config, home, creating=creating)
-        with update as managed:
-            if args.in_project:
-                binding = _in_project_binding(args, project)
-            elif joined is not None:
-                binding = joined
-            else:
-                binding = _binding_to_init(args, config, home, project, managed)
-            if creating:
-                checkpoint("ledger.created")
-            if project.ledger is not None and project.ledger != binding:
-                raise LedgerError("project_bound", f"project already uses ledger {project.ledger.directory_name}")
-            ledger = resolve_ledger(config, project=project, binding=binding)
-            client = build_client(args, config, ledger)
-            bind_lock = (
-                FileLock(ledger.path / ".bind.lock", fcntl.LOCK_EX, create_parent=False)
-                if ledger.in_project
-                else nullcontext()
-            )
-            try:
-                with bind_lock:
-                    registration = (
-                        _recover(client, config, ledger, project)
-                        if args.store_id is not None
-                        else _result(client.write("project.register", {"project_id": project.id, "key": project.key}))
-                    )
-            except LedgerError as exc:
-                if args.join is not None and exc.code == "project_key_taken":
-                    exc.fix = f"run rrun ledger init --join LEDGER with a ledger where key {project.key!r} is available"
-                raise
-            checkpoint("ledger.registered")
-        rewrite_project_binding(project, binding)
-        remember_binding(config.state_dir, project, binding)
+    update = nullcontext() if in_project or default else _managed_update(config, home, creating=creating)
+    with update as managed:
+        if default:
+            binding = None
+        elif joined is not None:
+            binding = joined
+        elif in_project:
+            binding = _in_project_binding(project, name, store_id)
+        else:
+            binding = _binding_to_init(config, home, project, managed, name, store_id)
+        if creating:
+            checkpoint("ledger.created")
+        ledger = (
+            resolve_ledger(config, "default")
+            if binding is None
+            else resolve_ledger(config, project=project, binding=binding)
+        )
+        client = build_client(args, config, ledger)
+        bind_lock = (
+            FileLock(ledger.path / ".bind.lock", fcntl.LOCK_EX, create_parent=False)
+            if ledger.in_project
+            else nullcontext()
+        )
+        try:
+            with bind_lock:
+                registration = (
+                    _recover(client, config, ledger, project)
+                    if store_id is not None
+                    else _result(client.write("project.register", {"project_id": project.id, "key": project.key}))
+                )
+        except LedgerError as exc:
+            if join is not None and exc.code == "project_key_taken":
+                exc.fix = f"run rrun ledger init --join LEDGER with a ledger where key {project.key!r} is available"
+            raise
+        checkpoint("ledger.registered")
+    updated = rewrite_project_binding(project, binding, default_ledger=binding is None)
+    choose_binding(config.state_dir, project, binding)
     instructions = []
     if legacy:
         instructions.append(f"Remove {LEGACY_PROJECT_FILENAME} and commit its removal with {PROJECT_FILENAME}.")
     if earlier:
         instructions.append(f"Use --ledger default for the {earlier} earlier runs in the default ledger.")
-    elif earlier is None:
+    elif earlier is None and not default:
         instructions.append(f"The default ledger on {home} was unavailable when checking for earlier runs.")
-    if not in_project:
+    if not in_project and not default:
         instructions.append(
             "If this is the first managed ledger on the home machine, run rrun service print --all-ledgers there "
             "and install the updated units or schedule the printed commands."
         )
+    selector = command = None
+    if not new and getattr(previous, "id", None) != getattr(binding, "id", None):
+        selector, command = _way_back(config, project, previous)
+        reach = f"{selector} reaches the earlier runs" if selector else "only going back reaches the earlier runs"
+        instructions.extend([f"Keep: {reach}.", f"Keep: {command} goes back."])
     instructions.append(
         f"Commit {PROJECT_FILENAME}, update every checkout and workstation, and use a ledger-aware rrun "
         "on every workstation and in every script before submitting again."
     )
-    return {
-        "ledger": _identity(binding),
+    return updated, {
+        "ledger": {"name": "default", "id": None} if binding is None else _identity(binding),
         "registration": registration,
         "project_file": str(project.root / PROJECT_FILENAME),
         "earlier_default_runs": earlier,
+        "earlier_runs_selector": selector,
+        "return_command": command,
         "instructions": instructions,
     }
+
+
+def init(args):
+    _require_no_selector(args)
+    if args.join is not None or args.default_ledger:
+        flag = "--join" if args.join is not None else "--default"
+        for option, value in (("--name", args.name), ("--store-id", args.store_id)):
+            if value is not None:
+                raise ToolError("usage", f"{option} cannot be combined with {flag}", exit_class="usage")
+    if args.join == "default":
+        raise ToolError("usage", "use ledger init --default to select the default ledger", exit_class="usage")
+    if args.name is not None and not is_ledger_name(args.name):
+        raise ToolError("usage", "a ledger name must be a project key other than 'default'", exit_class="usage")
+    if args.store_id is not None and not is_store_id(args.store_id):
+        raise ToolError("usage", "--store-id requires 32 lowercase hexadecimal characters", exit_class="usage")
+    config = load_ledger_config()
+    with project_for_update() as project:
+        _, result = choose(
+            args,
+            config,
+            project,
+            join=args.join,
+            default=args.default_ledger,
+            name=args.name,
+            in_project=args.in_project,
+            store_id=args.store_id,
+        )
+    return result
 
 
 def ls(args):
@@ -437,10 +544,10 @@ def _in_project_row(config, project, binding):
 def unbind(args):
     _require_no_selector(args)
     config = load_ledger_config()
-    with _project_for_update() as project:
+    with project_for_update() as project:
         path = project_file(project.root)
         rewrite_project_binding(project, None)
-        forget_binding(config.state_dir, project)
+        choose_binding(config.state_dir, project, None)
     return {"project_file": str(path), "ledger": _identity(project.ledger) if project.ledger else None}
 
 
@@ -457,6 +564,7 @@ def add_commands(commands, options):
             "rrun ledger init --in-project\n"
             "rrun ledger init --join example-project\n"
             "rrun ledger init --join ..\n"
+            "rrun ledger init --default\n"
             "rrun ledger init --store-id 89abcdef0123456789abcdef01234567",
         ),
         ("ls", ls, "rrun ledger ls\nrrun ledger ls --json"),
@@ -473,6 +581,9 @@ def add_commands(commands, options):
             placement = parser.add_mutually_exclusive_group()
             placement.add_argument("--in-project", action="store_true", help="store the ledger in the project tree")
             placement.add_argument("--join", metavar="LEDGER", help="join a managed ledger or another project by path")
+            placement.add_argument(
+                "--default", dest="default_ledger", action="store_true", help="choose the central default ledger"
+            )
             parser.add_argument("--store-id", metavar="ID", help="finish binding after an interrupted creation")
         elif name == "ls":
             parser.add_argument("--home-only", action="store_true", help=argparse.SUPPRESS)

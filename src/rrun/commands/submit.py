@@ -4,6 +4,7 @@
 
 from rrun.codes import LedgerError
 from rrun.commands.admin import _result
+from rrun.commands.payload_check import payload_checks
 
 
 def kind_policy(client, spec):
@@ -19,215 +20,14 @@ def kind_policy(client, spec):
     return policy
 
 
-def split_shell_commands(line):
-    """Split shell control operators, preserving redirects as separate tokens."""
-    import shlex
-
-    try:
-        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|<>")
-        lexer.whitespace_split = True
-        lexer.commenters = "#"
-        tokens = list(lexer)
-    except ValueError:
-        return []
-    commands, current = [], []
-    for token in tokens:
-        if token and all(char in ";&|" for char in token):
-            if current:
-                commands.append(current)
-            current = []
-        else:
-            current.append(token)
-    if current:
-        commands.append(current)
-    return commands
-
-
-def hard_link_destination(tokens):
-    """Find the destination of an ln command, excluding symbolic links."""
-    import os
-
-    if not tokens or os.path.basename(tokens[0]) != "ln":
-        return None
-    args = tokens[1:]
-    if any(arg == "--symbolic" or (arg.startswith("-") and not arg.startswith("--") and "s" in arg) for arg in args):
-        return None
-    positional, target, ended = [], None, False
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if not ended and arg == "--":
-            ended = True
-        elif not ended and arg in ("-t", "--target-directory"):
-            if index + 1 < len(args):
-                index += 1
-                target = args[index]
-        elif not ended and arg.startswith("--target-directory="):
-            target = arg.partition("=")[2]
-        elif ended or not arg.startswith("-"):
-            positional.append(arg)
-        index += 1
-    return (target if positional else None) if target else (positional[-1] if len(positional) >= 2 else None)
-
-
-def _allowed_write(path, roots):
-    import posixpath
-
-    path = (
-        path.replace("${DIR_RUN}", "$DIR_RUN").replace("${DIR_SCRATCH}", "$DIR_SCRATCH").replace("${TMPDIR}", "$TMPDIR")
-    )
-    if not path or ".." in path.split("/"):
-        return False
-    for root in ("$DIR_RUN", "$DIR_SCRATCH", "$TMPDIR", *roots):
-        root = root.replace("${USER}", "$USER").rstrip("/")
-        value = posixpath.normpath(path.replace("${USER}", "$USER"))
-        if value == root or value.startswith(root + "/"):
-            return True
-    return path == "/dev/null"
-
-
-def scan_shell_text(text, rel_path, roots):
-    """Return static findings for obvious write destinations and hard links."""
-    import os
-    import re
-
-    findings = []
-    for number, line in enumerate(text.splitlines(), 1):
-        for command in split_shell_commands(line):
-            if not command:
-                continue
-            name = os.path.basename(command[0])
-            destinations = []
-            for i, token in enumerate(command[:-1]):
-                if token in (">", ">>", "&>", "&>>", ">|"):
-                    destinations.append(command[i + 1])
-            args = [s for s in command[1:] if not s.startswith("-") and s not in (">", ">>", "<", "<<")]
-            if name in {"touch", "mkdir", "rmdir", "rm", "tee"}:
-                destinations.extend(args)
-            elif name in {"cp", "mv", "install", "rsync"} and len(args) >= 2:
-                destinations.append(args[-1])
-            elif name == "dd":
-                destinations.extend(s[3:] for s in command[1:] if s.startswith("of="))
-            for token in command:
-                match = re.fullmatch(r"(?:export\s+)?TMPDIR=(.+)", token)
-                if match:
-                    destinations.append(match[1])
-            for dest in dict.fromkeys(destinations):
-                if not _allowed_write(dest, roots):
-                    findings.append(
-                        {
-                            "check_name": "write_outside",
-                            "finding": f"line {number}: write destination {dest!r} is outside allowed places",
-                            "path": rel_path,
-                        }
-                    )
-            destination = hard_link_destination(command)
-            if destination and not destination.startswith(("$DIR_SNAPSHOT/", "${DIR_SNAPSHOT}/")):
-                findings.append(
-                    {
-                        "check_name": "hard_link_outside",
-                        "finding": f"line {number}: hard link destination {destination!r} is outside the snapshot",
-                        "path": rel_path,
-                    }
-                )
-    return findings
-
-
-def payload_checks(snapshot, entrypoints, roots, waivers, actor):
-    """Scan committed entry scripts and literal shell-script references recursively."""
-    import os
-    from pathlib import Path
-
-    tree = Path(snapshot.root).resolve()
-    anchor = tree / snapshot.anchor_layout
-    pending = list(entrypoints)
-    seen, raw = set(), []
-    while pending:
-        relative = pending.pop(0)
-        path = (anchor / relative).resolve()
-        if not path.is_relative_to(tree) or not path.is_file():
-            raise LedgerError(
-                "payload_invalid", f"entry or referenced script {relative!r} is absent from committed snapshot"
-            )
-        rel_path = path.relative_to(tree).as_posix()
-        if rel_path in seen:
-            continue
-        seen.add(rel_path)
-        try:
-            data = path.read_bytes()
-        except OSError as exc:
-            raise LedgerError("payload_invalid", f"cannot read {rel_path}: {exc}") from exc
-        if not (
-            path.suffix in (".sh", ".bash")
-            or (data.startswith(b"#!") and any(s in data.splitlines()[0] for s in (b"sh", b"bash")))
-        ):
-            continue
-        try:
-            text = data.decode("utf-8")
-        except UnicodeError as exc:
-            raise LedgerError("payload_invalid", f"cannot decode shell script {rel_path}: {exc}") from exc
-        raw.extend(scan_shell_text(text, rel_path, roots))
-        for line in text.splitlines():
-            for command in split_shell_commands(line):
-                if len(command) < 2:
-                    continue
-                name = os.path.basename(command[0])
-                if name in ("source", ".", "bash", "sh", "dash"):
-                    target = next((x for x in command[1:] if not x.startswith("-")), "")
-                elif command[0].endswith((".sh", ".bash")):
-                    target = command[0]
-                else:
-                    continue
-                for prefix in ("${DIR_SNAPSHOT}/", "$DIR_SNAPSHOT/"):
-                    if target.startswith(prefix):
-                        target = target[len(prefix) :]
-                        break
-                if target and not target.startswith(("/", "$", "~")) and not any(x in target for x in "*?[]"):
-                    pending.append(target)
-    grouped = {}
-    for finding in raw:
-        key = (finding["check_name"], finding["path"])
-        grouped.setdefault(key, []).append(finding["finding"])
-    parsed = {}
-    for waiver in waivers:
-        name, equal, reason = waiver.partition("=")
-        check, colon, path = name.partition(":")
-        key = (check, path if colon else None)
-        if not equal or not check or (colon and not path) or not reason.strip() or key in parsed:
-            raise LedgerError("waiver_invalid", f"invalid or duplicate waiver {waiver!r}; use CHECK[:PATH]=REASON")
-        parsed[key] = reason.strip()
-    used = set()
-    findings = []
-    for (check, path), messages in sorted(grouped.items()):
-        key = (check, path) if (check, path) in parsed else (check, None)
-        reason = parsed.get(key)
-        if reason:
-            used.add(key)
-        findings.append(
-            {
-                "check_name": check,
-                "path": path,
-                "finding": "; ".join(messages),
-                "waived": bool(reason),
-                "waiver_reason": reason,
-                "waiver_actor": actor if reason else None,
-            }
-        )
-    if set(parsed) - used:
-        raise LedgerError(
-            "waiver_invalid",
-            "waiver does not match a finding: " + ", ".join(str(x) for x in sorted(set(parsed) - used, key=str)),
-        )
-    return findings
-
-
 def _overrides(args):
     from rrun.model.spec import _RESOURCE_KEYS
 
-    override = {
-        key: getattr(args, key) for key in ("site", "kind", "label", "entrypoint", "expect", "scratch", "resume_from")
-    }
+    names = ("site", "kind", "label", "entrypoint", "expect", "scratch", "cache", "min_free", "resume_from", "replaces")
+    names = (*names, "account")
+    override = {key: getattr(args, key) for key in names}
     override["with"] = args.with_paths
+    override["pins"] = None if args.pins is None else _read_pins(args.pins)
     resource_values = {}
     for item in args.resource or []:
         key, sep, value = item.partition("=")
@@ -245,6 +45,26 @@ def _overrides(args):
             resource_values[key] = value
     override["resources"] = resource_values
     return override
+
+
+def _read_pins(path):
+    """Read the content of [pins] from a file, which may lie anywhere and need not be committed."""
+    import json
+    import tomllib
+    from pathlib import Path
+
+    file = Path(path)
+    loads = {".toml": tomllib.loads, ".json": json.loads}.get(file.suffix.lower())
+    if loads is None:
+        raise LedgerError("spec_invalid", f"--pins file must end in .toml or .json: {file}")
+    try:
+        value = loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LedgerError("spec_invalid", f"cannot read {file}: {exc}") from exc
+    # A JSON null would otherwise count as no --pins at all.
+    if not isinstance(value, dict):
+        raise LedgerError("spec_invalid", f"--pins file must hold a table: {file}")
+    return value
 
 
 def _read_spec(path, project):
@@ -269,6 +89,79 @@ def _places(site):
     return {"status": "configured", "root": storage["root"], "scratch": storage["scratch"]}
 
 
+def _default_place(places):
+    if "default" in places:
+        return "default"
+    return next(iter(places)) if len(places) == 1 else None
+
+
+def _choose_storage(site, spec, places=None, caches=None):
+    """Return the names of a run's scratch and cache places, None for the node's own scratch and for no cache.
+
+    A resolver site's places are known only in a session; without them only what the spec names is checked.
+    """
+    from rrun.common.sites import ABSENT
+
+    named, cache = spec.get("scratch"), spec.get("cache")
+    if named == "node":
+        if site.tables["capabilities"]["node_scratch"] is ABSENT:
+            raise LedgerError("spec_invalid", "scratch 'node' needs the site's capabilities.node_scratch")
+        scratch = None
+    elif places is None:
+        scratch = named
+    else:
+        if named is not None and named not in places:
+            raise LedgerError("spec_invalid", f"scratch place {named!r} is not in site storage.scratch")
+        scratch = named or _default_place(places)
+        if scratch is None and site.tables["capabilities"]["node_scratch"] is ABSENT:
+            if places:
+                detail = f"no scratch place is chosen among {', '.join(places)}: "
+                detail += "pass --scratch NAME or name a place 'default' in site storage.scratch"
+            else:
+                detail = "the site has no scratch place and no node scratch: "
+                detail += "set site storage.scratch or capabilities.node_scratch"
+            raise LedgerError("spec_invalid", detail)
+    if caches is not None:
+        if cache is not None and cache not in caches:
+            raise LedgerError("spec_invalid", f"cache place {cache!r} is not in site storage.cache")
+        cache = cache or _default_place(caches)
+    chosen = "node" if named == "node" or (places is not None and scratch is None) else scratch
+    needs = site.tables["storage"]["needs_min_free"]
+    if needs is not ABSENT and chosen in needs and not spec.get("min_free"):
+        detail = f"scratch {chosen!r} needs a positive min_free (site storage.needs_min_free)"
+        raise LedgerError("spec_invalid", detail)
+    return scratch, cache
+
+
+def _resolve_places(site, session):
+    """Ask the site session where storage is, running the site's resolver if it has one."""
+    from rrun.common.sites import ABSENT
+
+    storage = site.tables["storage"]
+    request = {
+        "root": None if storage["root"] is ABSENT else storage["root"],
+        "scratch": storage["scratch"],
+        "cache": storage["cache"],
+        "resolver": None if storage["resolver"] is ABSENT else storage["resolver"],
+    }
+    return session.request("resolve_storage", request)
+
+
+def _shared_places(site, session, root, names):
+    """Ask the site whether the root and these scratch places, `node` included, can serve every account of the site."""
+    from rrun.common.sites import ABSENT
+
+    storage = site.tables["storage"]
+    places = {**storage["scratch"], "node": site.tables["capabilities"]["node_scratch"]}
+    request = {
+        "configured": None if storage["root"] is ABSENT else storage["root"],
+        "root": root,
+        "scratch": {name: places[name] for name in names if places.get(name, ABSENT) is not ABSENT},
+        "accounts": list(site.accounts),
+    }
+    return session.request("shared_check", request)
+
+
 def _ledger_run_root(root, ledger):
     """Place project-ledger runs below the site's base root."""
     import posixpath
@@ -283,6 +176,7 @@ def _ledger_run_root(root, ledger):
 
 def _new_submission_client(args, config, project):
     from rrun.commands import admin
+    from rrun.commands.ledger import require_choice
     from rrun.commands.reads import _ledger_query
     from rrun.sites.config import resolve_ledger
     from rrun.sites.project import remembered_binding
@@ -294,12 +188,17 @@ def _new_submission_client(args, config, project):
         if remembered is not None:
             fix = (
                 f"pass --ledger {remembered.name} to submit to the remembered ledger, pass --ledger default "
-                "to use the default ledger, or run rrun ledger unbind if the project has been unbound elsewhere"
+                "to use the default ledger, run rrun ledger init --default if the project now uses the central "
+                "ledger, or run rrun ledger unbind if the project has been unbound elsewhere"
             )
             if selector not in (remembered.name, remembered.directory_name):
-                raise LedgerError(
-                    "project_bound", f"this checkout predates binding to {remembered.directory_name}", fix=fix
-                )
+                message = f"this checkout predates binding to {remembered.directory_name}"
+                if project.default_ledger:
+                    message = (
+                        "this checkout chooses the central ledger, but this workstation last saw the project "
+                        f"bound to {remembered.directory_name}"
+                    )
+                raise LedgerError("project_bound", message, fix=fix)
             ledger = resolve_ledger(config, project=project, binding=remembered)
             try:
                 query = _ledger_query(config, ledger, admin.actor(args.actor), existing_only=True)
@@ -317,6 +216,7 @@ def _new_submission_client(args, config, project):
                     fix=fix,
                 )
             return admin.build_client(args, config, ledger)
+        require_choice(config, project)
     if selector is not None and selector not in valid:
         raise LedgerError(
             "project_bound",
@@ -338,7 +238,7 @@ def plan(args, *, submission_client=None, submission_project=None):
     from rrun.model.spec import canonical_json, resolve_spec
     from rrun.mover.snapshot import build_snapshot
     from rrun.sites.config import load_ledger_config
-    from rrun.sites.project import find_project
+    from rrun.sites.project import expand_run_handle, find_project
     from rrun.sites.tables import load_site_file
 
     if not args.dry_run:
@@ -351,16 +251,22 @@ def plan(args, *, submission_client=None, submission_project=None):
         raise LedgerError("spec_invalid", "submit --dry-run requires a spec file")
     project = submission_project if submission_project is not None else find_project(Path.cwd())
     raw = _read_spec(args.spec, project)
-    defaults = {"site": project.site, "expect": list(project.expect)}
+    defaults = {name: getattr(project, name) for name in ("site", "scratch", "cache", "min_free")}
+    defaults["expect"] = list(project.expect)
     override = _overrides(args)
     preliminary = resolve_spec(raw, defaults=defaults, overrides=override)
     config = load_ledger_config()
-    site = load_site_file(preliminary["site"], config=config)
+    account = preliminary.get("account")
+    site = load_site_file(preliminary["site"], config=config, account=account)
     site_defaults = {k: v for k, v in site.tables["submit"]["defaults"].items() if v is not ABSENT}
-    spec = resolve_spec(raw, defaults=defaults, overrides=override, site_defaults=site_defaults)
+    spec = resolve_spec(
+        raw, defaults=defaults, overrides=override, site_defaults=site_defaults, site_env=site.tables["env"]
+    )
     places = _places(site)
-    if places["status"] == "configured" and "scratch" in spec and spec["scratch"] not in places["scratch"]:
-        raise LedgerError("spec_invalid", f"scratch place {spec['scratch']!r} is not in site storage.scratch")
+    if places["status"] == "configured":
+        _choose_storage(site, spec, places["scratch"], site.tables["storage"]["cache"])
+    else:
+        _choose_storage(site, spec)
     driver_class = load_driver(site.tables["scheduler"]["driver"])
     module = importlib.import_module(driver_class.__module__)
     render = getattr(module, "render_submit", None)
@@ -375,6 +281,10 @@ def plan(args, *, submission_client=None, submission_project=None):
         home = client.ledger.home
         upgrade_target = "this machine" if home == "local" else f"the store's home machine ({home})"
         client.require_operation_version("run.register", 2, upgrade_target=upgrade_target)
+    if "replaces" in spec:
+        # The ledger keeps the full ID: a label or @last would name another run later.
+        values = {"handle": expand_run_handle(spec["replaces"]), "project_id": project.id}
+        spec["replaces"] = _result(client.query("run.resolve", values))["run"]["run_id"]
     policy = kind_policy(client, spec)
     roots = []
     if places["status"] == "configured":
@@ -455,18 +365,38 @@ def add_commands(commands, options):
         "submit", help="Plan or submit a run", epilog="rrun submit run.toml --dry-run\nrrun submit run.toml"
     )
     options(parser)
-    parser.add_argument("spec", nargs="?", help="project-relative submission TOML")
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--resume", metavar="RUN")
+    parser.add_argument("spec", nargs="?", help="spec file inside the project")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan; do not contact the site")
+    parser.add_argument("--resume", metavar="RUN", help="finish an interrupted submission")
     parser.add_argument("--yes-large", action="store_true", help="approve a transfer above its confirmation size")
-    parser.add_argument("--takeover", metavar="REASON", help="start a new transfer when resuming another client's run")
-    for flag in ("site", "kind", "label", "entrypoint", "scratch", "resume-from", "memory", "walltime"):
-        parser.add_argument("--" + flag)
-    parser.add_argument("--cpus", type=int)
-    parser.add_argument("--with", dest="with_paths", action="append")
-    parser.add_argument("--expect", action="append")
-    parser.add_argument("--resource", action="append")
-    parser.add_argument("--waive", action="append")
+    parser.add_argument("--takeover", metavar="REASON", help="with --resume, take over another client's transfer")
+    parser.add_argument("--pins", metavar="FILE", help="TOML or JSON file in place of the spec's [pins]")
+    parser.add_argument("--replaces", metavar="RUN", help="earlier run that this one stands in for")
+    for flag, metavar, text in (
+        ("site", "KEY", "key of the site file"),
+        ("kind", None, "production, validation, probe or your own kind"),
+        ("label", None, "name to select the run by"),
+        ("entrypoint", "PATH", "program of every job, within the snapshot"),
+        ("scratch", "NAME", "scratch place, or node for the node's own disk"),
+        ("resume-from", "RUN", "run whose checkpoint/ this run reads"),
+        ("memory", "SIZE", "memory of every job, such as 8G"),
+        ("walltime", "TIME", "time limit of every job, such as 02:00:00"),
+    ):
+        parser.add_argument("--" + flag, metavar=metavar, help=text)
+    parser.add_argument("--account", help="one of the site's [[account]] accounts")
+    parser.add_argument("--cache", metavar="NAME", help="cache place, given to the payload as DIR_CACHE")
+    parser.add_argument("--min-free", metavar="SIZE", help="free scratch needed at start, such as 200G")
+    parser.add_argument("--cpus", metavar="N", type=int, help="CPUs of each task of every job")
+    parser.add_argument(
+        "--with", metavar="PATH", dest="with_paths", action="append", help="another repository to snapshot; repeatable"
+    )
+    parser.add_argument("--expect", metavar="PATTERN", action="append", help="file the run must leave; repeatable")
+    parser.add_argument(
+        "--resource", metavar="KEY=VALUE", action="append", help="a job resource, such as gpus=1; repeatable"
+    )
+    parser.add_argument(
+        "--waive", metavar="CHECK[:PATH]=REASON", action="append", help="accept a payload check finding; repeatable"
+    )
     parser.set_defaults(handler=plan, renderer=render_plan)
 
 
@@ -544,6 +474,37 @@ def _frozen_jobs(resolved):
     return spec, jobs
 
 
+def _run_record(resolved, spec, snapshot_dir):
+    """The text of $DIR_RUN/run.json, built from what the ledger holds, so that a resume writes the same bytes."""
+    import json
+
+    run, project = resolved["run"], resolved["project_key"]
+    record = {
+        "schema": 1,
+        "run_id": run["run_id"],
+        "project": project,
+        "label": run["label"],
+        "kind": run["kind"],
+        "site": run["site_key"],
+        "account": run["account"],
+        "registered_at": run["registered_at"],
+        "repositories": [
+            {
+                "role": "entry" if item["layout_path"] == project else "with",
+                "key": item["layout_path"].rsplit("/", 1)[-1],
+                "commit": item["commit_id"],
+                "path": item["layout_path"],
+            }
+            for item in resolved["submission"]["repositories"]
+        ],
+        "snapshot": {"directory": snapshot_dir, "digest": run["snapshot_digest"]},
+        "replaces": spec.get("replaces"),
+        "pins": spec.get("pins", {}),
+        "spec": spec,
+    }
+    return json.dumps(record, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+
+
 def _get_run(client, handle):
     from rrun.commands.admin import _result
     from rrun.sites.project import expand_run_handle
@@ -593,14 +554,37 @@ def _registration(client, site, planned, project):
             "hostnames": site.site["hostnames"],
             "token": token,
         }
-        _result(client.register("run.register", fields))
+        reply = client.register("run.register", fields)
+        # The reason is looked up only after a refusal, so an ordinary submission makes no extra call.
+        if (reply.get("error") or {}).get("code") == "dependency_missing" and client.ledger.name == "default":
+            found = client.query("project.get", {"project_id": project.id})
+            if (found.get("error") or {}).get("code") == "project_not_found":
+                raise LedgerError(
+                    "project_not_found",
+                    f"project {project.key!r} is not registered in this central ledger",
+                    fix="rrun ledger init --default",
+                )
+        _result(reply)
     checkpoint("submit.registered")
     return _get_run(client, run_id)
 
 
+def check_direct_host(driver, run, session):
+    """Refuse to start a direct job on another host than the recorded one, the only host that is asked about it."""
+    host = session.hello["host"]
+    if driver.name == "direct" and run["host_seen"] and host != run["host_seen"]:
+        raise LedgerError(
+            "submit_identity_changed",
+            f"this session is on host {host!r}, but the direct jobs of this run belong to host {run['host_seen']!r}",
+            fix=f"connect to host {run['host_seen']}",
+        )
+
+
 def _stage(client, site, session, resolved, spec):
+    import os
+
     from rrun.commands.admin import _result
-    from rrun.common.sites import ABSENT
+    from rrun.endpoint.launcher import RUN_SCRATCH, run_scratch
     from rrun.endpoint.layout import run_path
 
     run = resolved["run"]
@@ -608,25 +592,15 @@ def _stage(client, site, session, resolved, spec):
         if session.hello["user"] != run["account"]:
             raise LedgerError("submit_identity_changed", "site account differs from the account frozen for this run")
         return resolved
-    storage = site.tables["storage"]
-    options = {
-        "root": None if storage["root"] is ABSENT else storage["root"],
-        "scratch": storage["scratch"],
-        "resolver": None if storage["resolver"] is ABSENT else storage["resolver"],
-    }
-    places = session.request("resolve_storage", options)
+    places = _resolve_places(site, session)
     root = _ledger_run_root(places["root"], client.ledger)
-    scratch = spec.get("scratch")
-    if scratch is None:
-        scratch = (
-            "default"
-            if "default" in places["scratch"]
-            else next(iter(places["scratch"]))
-            if len(places["scratch"]) == 1
-            else None
-        )
-    if scratch is not None and scratch not in places["scratch"]:
-        raise LedgerError("spec_invalid", "scratch place is not in the site's resolved places")
+    scratch, _ = _choose_storage(site, spec, places["scratch"], places.get("cache", {}))
+    if site.accounts:
+        problems = _shared_places(site, session, places["root"], [scratch or "node"])
+        for name, problem in [(None, problems["root"]), *problems["scratch"].items()]:
+            if problem is not None:
+                message = problem if name is None else f"scratch place {name!r} {problem}"
+                raise LedgerError("storage_resolution_failed", message)
     source = None
     if (handle := spec.get("resume_from")) is not None:
         try:
@@ -640,14 +614,20 @@ def _stage(client, site, session, resolved, spec):
                 handle=handle,
             ) from exc
     project, runname = run["run_id"].split("/")
+    directory = run_path(root, project, runname)
+    # Registered by the folder directly above this run's attempts, the only one that cleanup will accept.
+    parents = {
+        name: run_scratch(directory) if path == RUN_SCRATCH else os.path.join(path, project)
+        for name, path in places["scratch"].items()
+    }
     fields = {
         "run_id": run["run_id"],
         "account": session.hello["user"],
         "host_seen": session.hello["host"],
         "run_root": root,
-        "run_directory": run_path(root, project, runname),
+        "run_directory": directory,
         "scratch_place": scratch,
-        "storage_places": places["scratch"],
+        "storage_places": parents,
         "checkpoint_run_id": source,
     }
     _result(client.write("run.staged", fields))
@@ -728,6 +708,7 @@ def _place(client, site, config, session, resolved, args):
 
 def _transfer_snapshot_source(project, resolved, workspace):
     """Keep the source path and frozen manifest available across transfer resumes."""
+    import os
     from pathlib import Path
     import tempfile
 
@@ -739,6 +720,9 @@ def _transfer_snapshot_source(project, resolved, workspace):
         with tempfile.TemporaryDirectory(prefix=".snapshot-", dir=workspace.parent) as temporary:
             directory = Path(temporary)
             snapshot = _restore_snapshot(project, resolved, directory)
+            # The transfer command compares modes, and a later copy may come from a workstation with another umask.
+            for folder, _, _ in os.walk(snapshot.root):
+                os.chmod(folder, 0o755)
             (directory / "manifest.jsonl.gz").write_bytes(manifest.encode_manifest(snapshot.manifest))
             try:
                 stage._rename_no_replace(str(directory), str(workspace))
@@ -803,14 +787,16 @@ def _snapshot_tree(project, resolved, tree, entries):
     saved = resolved["submission"]["snapshot"]
     if digest != resolved["run"]["snapshot_digest"] or len(entries) != saved["file_count"]:
         raise LedgerError("snapshot_changed", "rebuilt tree does not match the registered snapshot")
+    repositories = tuple((item["layout_path"], item["commit_id"]) for item in resolved["submission"]["repositories"])
     return SnapshotTree(
         tree,
         project.key,
         entries,
         digest,
+        # The folder may be named for an earlier run's commit; the commits are this run's.
         saved["directory_name"],
-        saved["anchor_commit"],
-        tuple((item["layout_path"], item["commit_id"]) for item in resolved["submission"]["repositories"]),
+        dict(repositories)[project.key],
+        repositories,
         len(entries),
         sum(item["size"] for item in entries if item["type"] == "file"),
     )
@@ -825,6 +811,7 @@ def _launch(client, site, session, resolved, spec, jobs, driver):
     from rrun.commands.admin import _result
     from rrun.common.checkpoints import checkpoint
     from rrun.common.sites import ABSENT
+    from rrun.endpoint.launcher import REVIEW_MARGIN, run_scratch
     from rrun.endpoint.layout import snapshot_path
     from rrun.launcher.headers import header, seal_header
 
@@ -859,17 +846,43 @@ def _launch(client, site, session, resolved, spec, jobs, driver):
     if source:
         previous = _get_run(client, source[0])["run"]
         resume_dir = os.path.join(previous["run_directory"], "checkpoint")
+    key = resolved["project_key"]
+    capabilities, storage = site.tables["capabilities"], site.tables["storage"]
     places = {item["name"]: item["absolute_path"] for item in resolved["storage_places"]}
-    scratch = places.get(run["scratch_place"])
-    node = site.tables["capabilities"]["node_scratch"]
-    if node is ABSENT:
-        node = None
+    parent = places.get(run["scratch_place"])
+    if parent == run_scratch(directory):
+        kind, place = "run", parent
+    elif parent:
+        # A run that 0.2.0 staged has the bare place registered.
+        kind, place = "place", os.path.dirname(parent) if os.path.basename(parent) == key else parent
     else:
-        node = session.request("resolve_storage", {"root": "/", "scratch": {"node": node}, "resolver": None})[
-            "scratch"
-        ]["node"]
-    if not scratch and not node:
-        raise LedgerError("spec_invalid", "the site must provide a scratch place or node scratch")
+        node = capabilities["node_scratch"]
+        if node is ABSENT:
+            raise LedgerError("spec_invalid", "the site must provide a scratch place or node scratch")
+        request = {"root": "/", "scratch": {"node": node}, "resolver": None}
+        kind, place = "node", session.request("resolve_storage", request)["scratch"]["node"]
+        parent = os.path.join(place, key)
+    dir_cache = None
+    if storage["cache"] or storage["resolver"] is not ABSENT or "cache" in spec:
+        caches = _resolve_places(site, session).get("cache", {})
+        cache = _choose_storage(site, spec, caches=caches)[1]
+        if cache is not None:
+            dir_cache = os.path.join(caches[cache], key)
+    quota = capabilities["quota_free_command"]
+    owner = None
+    if storage["machine"] is not ABSENT:
+        actor = client.actor
+        known = actor.get("tool") and actor.get("session")
+        label = spec.get("label")
+        walltime = max((j["resources"].get("walltime", 0) for j in jobs if j["role"] == "payload"), default=0)
+        owner = {
+            "machine": storage["machine"],
+            "account": run["account"],
+            "owner": "{}:{}".format(actor["tool"], actor["session"]) if known else "manual:" + actor["user"],
+            "project": key,
+            "purpose": "rrun " + run_id + (f" ({label})" if label else ""),
+            "review_after_seconds": walltime + REVIEW_MARGIN,
+        }
     python = session.request("resolve_program", {"python": site.ssh["python"]})["python"]
     import math
 
@@ -883,7 +896,7 @@ def _launch(client, site, session, resolved, spec, jobs, driver):
         raise LedgerError("driver_capability_missing", "submitting driver must declare a valid term_wait_seconds")
     inline = len(jobs) == 1 and jobs[0]["role"] == "payload" and "array" not in jobs[0]
     launch = {
-        "schema": 1,
+        "schema": 2,
         "run_id": run_id,
         "driver": driver.name,
         "dir_run": directory,
@@ -891,8 +904,19 @@ def _launch(client, site, session, resolved, spec, jobs, driver):
         "dir_output": os.path.join(directory, "output"),
         "dir_checkpoint": os.path.join(directory, "checkpoint"),
         "dir_resume_checkpoint": resume_dir,
-        "scratch_place": scratch,
-        "node_scratch": node,
+        # From the registered spec, so a site file edited since then changes nothing.
+        "env": spec.get("env", {}),
+        "scratch": {
+            "kind": kind,
+            "place": place,
+            "parent": parent,
+            "min_free_bytes": spec.get("min_free") or None,
+            # An account's quota does not apply to a node's own disk.
+            "quota_free_command": None if quota is ABSENT or kind == "node" else quota,
+            "owner": owner,
+        },
+        "dir_cache": dir_cache,
+        "shared_group": bool(site.accounts),
         "process_tracking": site.tables["capabilities"]["process_tracking"],
         "term_wait_seconds": term_wait,
         "inline_seal": inline,
@@ -913,6 +937,7 @@ def _launch(client, site, session, resolved, spec, jobs, driver):
     files = {
         name: (module_dir / name).read_text(encoding="utf-8") for name in ("launcher.py", "seal.py", "manifest.py")
     }
+    files["run.json"] = _run_record(resolved, spec, snapshot_dir)
     renderer = getattr(importlib.import_module(driver.__class__.__module__), "render_submit")
     arrays = {j["name"]: "array" in j for j in jobs}
     for job in jobs:
@@ -1047,7 +1072,6 @@ def _report_result(run, jobs, receipts, allocations, reused, snapshot, observed_
 def execute(args):
     """Execute a new plan or reconcile an existing run without duplicate jobs."""
     import argparse
-    import fnmatch
     from pathlib import Path
     import rrun.endpoint as endpoint
 
@@ -1055,7 +1079,7 @@ def execute(args):
     from rrun.commands.reads import action_run
     from rrun.common.checkpoints import checkpoint
     from rrun.common.output import ToolError
-    from rrun.common.session import endpoint_modules, open_site_session
+    from rrun.common.session import endpoint_modules, host_matches, open_site_session
     from rrun.drivers.base import load_driver
     from rrun.sites.config import load_ledger_config
     from rrun.sites.project import find_project
@@ -1075,6 +1099,8 @@ def execute(args):
                 "label",
                 "entrypoint",
                 "scratch",
+                "cache",
+                "min_free",
                 "resume_from",
                 "memory",
                 "walltime",
@@ -1083,6 +1109,9 @@ def execute(args):
                 "expect",
                 "resource",
                 "waive",
+                "pins",
+                "replaces",
+                "account",
             )
         ):
             raise LedgerError("spec_invalid", "submit --resume takes only the run handle")
@@ -1095,7 +1124,7 @@ def execute(args):
         plan_args = argparse.Namespace(**vars(args))
         plan_args.dry_run = True
         planned = plan(plan_args, submission_client=client, submission_project=project)
-        site = load_site_file(planned["site"], config=config)
+        site = load_site_file(planned["site"], config=config, account=planned["spec"].get("account"))
         resolved = _registration(client, site, planned, project)
     run = resolved["run"]
     spec, jobs = _frozen_jobs(resolved)
@@ -1134,7 +1163,8 @@ def execute(args):
         )
     if run["launch_state"] not in ("registered", "staged", "submit_unknown"):
         raise LedgerError("spec_invalid", "run cannot be resumed from its current launch state")
-    site = load_site_file(run["site_key"], config=config)
+    # Until a session has recorded the run's account, the spec's choice stands, and the site must still have it.
+    site = load_site_file(run["site_key"], config=config, account=run["account"] or spec.get("account"))
     driver = load_driver(site.tables["scheduler"]["driver"])(site.key, capabilities=site.tables["capabilities"])
     ops = sorted(set(driver.endpoint_modules) | {"stage", "submit"})
     with open_site_session(
@@ -1151,10 +1181,11 @@ def execute(args):
             "interpreter_unavailable": "refused",
         },
     ) as session:
-        if run["launch_state"] != "registered" and not any(
-            fnmatch.fnmatchcase(session.hello["host"], pattern) for pattern in resolved["submission"]["hostnames"]
+        if run["launch_state"] != "registered" and not host_matches(
+            session.hello["host"], resolved["submission"]["hostnames"]
         ):
             raise LedgerError("submit_identity_changed", "site hostname differs from the patterns frozen for the run")
+        check_direct_host(driver, run, session)
         resolved = _stage(client, site, session, resolved, spec)
         run = resolved["run"]
         reused, cleanup_error = _place(client, site, config, session, resolved, args)

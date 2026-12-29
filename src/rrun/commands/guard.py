@@ -8,9 +8,11 @@ import sys
 from importlib.resources import files
 
 from rrun.codes import LedgerError
+from rrun.common.config import effective_alias
 from rrun.common.output import ToolError
 from rrun.model.guard import classify
 from rrun.sites.config import load_ledger_config
+from rrun.sites.tables import load_site_file
 
 
 def add_commands(commands, options):
@@ -27,6 +29,20 @@ def render(result):
     lines = [result["verdict"] + ": " + result["reason"]]
     lines.extend(f"{m['class']}: {m['fragment']} (use {m['suggested_command']})" for m in result["classes"])
     return "\n".join(lines)
+
+
+def _account_aliases(config):
+    """Every account's alias of the protected sites that list several accounts."""
+    aliases = []
+    for key in config.values["guard"]["sites"]:
+        try:
+            site = load_site_file(key, config=config)
+            views = [load_site_file(key, config=config, account=name) for name in site.accounts]
+        except ToolError:
+            # Without a readable site file a site is known by its key and the workstation's alias alone.
+            continue
+        aliases.extend(effective_alias(view, config).value for view in views)
+    return aliases
 
 
 def guard(args):
@@ -51,7 +67,8 @@ def guard(args):
         raise ToolError("usage", "provide a command after -- or on stdin", exit_class="usage")
     config = load_ledger_config()
     try:
-        result = classify(text, config.values["guard"]["sites"], config.aliases)
+        protected = [*config.values["guard"]["sites"], *_account_aliases(config)]
+        result = classify(text, protected, config.aliases)
     except ValueError as exc:
         raise ToolError("usage", f"cannot parse command: {exc}", exit_class="usage") from exc
     if result["verdict"] == "block":
